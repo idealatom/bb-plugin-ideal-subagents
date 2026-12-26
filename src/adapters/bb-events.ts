@@ -126,15 +126,15 @@ function openStep(
       toolCalls: [],
     };
     agent.steps.set(key, step);
-    for (const [oldKey, old] of agent.steps) {
-      if (agent.steps.size <= LIMITS.maxSteps) break;
-      // Its end is yet to come, and has to find it.
-      if (old.status === "running") continue;
-      agent.steps.delete(oldKey);
-      agent.clip.truncated = true;
-    }
   }
   step.status = status;
+  for (const [oldKey, old] of agent.steps) {
+    if (agent.steps.size <= LIMITS.maxSteps) break;
+    // Its end is yet to come, and has to find it.
+    if (old.status === "running") continue;
+    agent.steps.delete(oldKey);
+    agent.clip.truncated = true;
+  }
   return step;
 }
 

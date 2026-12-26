@@ -108,8 +108,10 @@ describe("host.ts entry", () => {
         join(appData, "brain", id, ".system_generated", "logs");
       const watched = new Map<string, (event: unknown) => unknown>();
       const opened: string[] = [];
+      const refuse = new Set<string>();
       const harness = experimental_createHostEntryHarness(hostEntry, {
         experimental_watch: async ({ rootPath }, listener) => {
+          if (refuse.has(rootPath)) throw new Error("no such folder");
           opened.push(rootPath);
           watched.set(rootPath, listener as (event: unknown) => unknown);
           return { dispose: async () => void watched.delete(rootPath) };
@@ -125,7 +127,7 @@ describe("host.ts entry", () => {
       };
       const list = (signal?: AbortSignal) =>
         harness.experimental_call("listHostSubagents", thread, { signal });
-      return { harness, logsOf, watched, opened, write, list };
+      return { harness, logsOf, watched, opened, refuse, write, list };
     }
 
     it("reports changed files, and nothing else a watcher says", async () => {
@@ -179,6 +181,18 @@ describe("host.ts entry", () => {
       const listing = list(cancelled.signal);
       cancelled.abort();
       await listing.catch(() => undefined);
+      await list();
+      expect([...watched.keys()]).toContain(logsOf(parentId));
+      await harness.experimental_dispose();
+    });
+
+    it("tries a folder again that could not be watched", async () => {
+      const { harness, logsOf, watched, refuse, write, list } = watchingHost();
+      write(parentId);
+      refuse.add(logsOf(parentId));
+      await list();
+      expect([...watched.keys()]).not.toContain(logsOf(parentId));
+      refuse.clear();
       await list();
       expect([...watched.keys()]).toContain(logsOf(parentId));
       await harness.experimental_dispose();

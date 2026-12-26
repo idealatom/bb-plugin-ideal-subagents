@@ -163,8 +163,11 @@ function watchFolders(
         { rootPath, debounceMs: 300, maxWaitMs: 1500 },
         (event) => onEvent(rootPath, event),
       )
-      // The folder went away; the others still report.
-      .catch(() => null);
+      // The others still report; the next listing tries this one again.
+      .catch(() => {
+        folders.delete(rootPath);
+        return null;
+      });
     folders.set(rootPath, subscription);
   }
 }

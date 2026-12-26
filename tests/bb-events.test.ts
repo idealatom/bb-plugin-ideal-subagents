@@ -923,6 +923,17 @@ describe("bb-events adapter", () => {
     });
   });
 
+  it("comes back to its limit once commands that ran side by side end", () => {
+    const reducer = new SubagentReducer();
+    for (const event of launch) reducer.apply(event);
+    for (let n = 1; n <= 210; n++) reducer.apply(command(n + 10, `cmd-${n}`));
+    for (let n = 1; n <= 210; n++) reducer.apply(command(n + 300, `cmd-${n}`, "ok"));
+    const { steps, summary, truncated } = reducer.detail("agent-1")!;
+    expect(summary).toMatchObject({ stepCount: 210, toolCallCount: 210 });
+    expect(steps).toHaveLength(200);
+    expect(truncated).toBe(true);
+  });
+
   it("finds an agent by any call that launched or resumed it, however deep", () => {
     const reducer = new SubagentReducer();
     for (const event of launch) reducer.apply(event);
