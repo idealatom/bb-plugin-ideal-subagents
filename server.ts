@@ -8,7 +8,6 @@ import {
 import { SubagentReducer } from "./src/adapters/bb-events.js";
 import {
   LIMITS,
-  capList,
   sortSubagents,
   type SubagentSummary,
 } from "./src/types.js";
@@ -63,11 +62,11 @@ interface HostSource {
 function mergeSummaries(
   bbSummaries: readonly SubagentSummary[],
   hostSummaries: readonly SubagentSummary[],
-): { items: SubagentSummary[]; truncated: boolean } {
+): SubagentSummary[] {
   const byId = new Map(
     [...bbSummaries, ...hostSummaries].map((item) => [item.id, item]),
   );
-  return capList(sortSubagents([...byId.values()]), LIMITS.maxTopLevel);
+  return sortSubagents([...byId.values()]).slice(0, LIMITS.maxTopLevel);
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -214,14 +213,10 @@ export default async function plugin(bb: BbPluginApi) {
             { hostId, signal: ctx.experimental_signal },
           ),
       );
-      const own = reducer.list();
-      const merged = mergeSummaries(own.summaries, answer?.summaries ?? []);
       return {
         threadId,
         providerId,
-        subagents: merged.items,
-        truncated:
-          own.truncated || merged.truncated || (answer?.truncated ?? false),
+        subagents: mergeSummaries(reducer.list(), answer?.summaries ?? []),
         hostWarning,
       };
     },

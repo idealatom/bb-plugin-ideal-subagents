@@ -411,7 +411,6 @@ describe("host-agy adapter", () => {
 
     const detail = await getAgySubagentDetail(parentId, subId, { brainRoot: root });
     expect(detail).not.toBeNull();
-    expect(detail!.truncated).toBe(true);
     expect(detail!.steps).toHaveLength(200);
     expect(detail!.children).toHaveLength(1);
     expect(detail!.children[0]!.id).toBe(nestedId);

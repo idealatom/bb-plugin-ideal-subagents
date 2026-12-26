@@ -6,7 +6,7 @@ function reduceThreadEvents(events: readonly ThreadEvent[]) {
   const reducer = new SubagentReducer();
   for (const event of events) reducer.apply(event);
   return {
-    ...reducer.list(),
+    summaries: reducer.list(),
     details: { get: (id: string) => reducer.detail(id) },
   };
 }
@@ -881,9 +881,9 @@ describe("bb-events adapter", () => {
         status: "completed",
       }),
     );
-    expect(reducer.list().summaries).toEqual([]);
+    expect(reducer.list()).toEqual([]);
     for (const event of launch) reducer.apply(event);
-    expect(reducer.list().summaries).toEqual(reduceThreadEvents(launch).summaries);
+    expect(reducer.list()).toEqual(reduceThreadEvents(launch).summaries);
   });
 
   it("gives out details that later events leave as they were", () => {
@@ -902,10 +902,9 @@ describe("bb-events adapter", () => {
     const reducer = new SubagentReducer();
     for (const event of launch) reducer.apply(event);
     for (let n = 1; n <= 250; n++) reducer.apply(command(n + 10, `cmd-${n}`, "ok"));
-    const { steps, summary, truncated } = reducer.detail("agent-1")!;
+    const { steps, summary } = reducer.detail("agent-1")!;
     expect(summary).toMatchObject({ stepCount: 250, toolCallCount: 250 });
     expect([steps.length, steps[0]!.index, steps.at(-1)!.index]).toEqual([200, 51, 250]);
-    expect(truncated).toBe(true);
   });
 
   it("counts a command once though many others began before it ended", () => {
@@ -928,10 +927,9 @@ describe("bb-events adapter", () => {
     for (const event of launch) reducer.apply(event);
     for (let n = 1; n <= 210; n++) reducer.apply(command(n + 10, `cmd-${n}`));
     for (let n = 1; n <= 210; n++) reducer.apply(command(n + 300, `cmd-${n}`, "ok"));
-    const { steps, summary, truncated } = reducer.detail("agent-1")!;
+    const { steps, summary } = reducer.detail("agent-1")!;
     expect(summary).toMatchObject({ stepCount: 210, toolCallCount: 210 });
     expect(steps).toHaveLength(200);
-    expect(truncated).toBe(true);
   });
 
   it("finds an agent by any call that launched or resumed it, however deep", () => {

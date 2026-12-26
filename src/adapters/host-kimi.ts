@@ -3,15 +3,14 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   LIMITS,
-  capList,
   sortSubagents,
   truncateChars,
+  truncateText,
   type SubagentDetail,
   type SubagentStep,
   type SubagentToolCall,
 } from "../types.js";
 import {
-  Clipper,
   asRecord,
   asString,
   elapsedMs,
@@ -104,7 +103,6 @@ function readSubagent(
     return null;
   }
 
-  const clip = new Clipper();
   const steps: SubagentStep[] = [];
   let prompt: string | null = null;
   let finalOutput: string | null = null;
@@ -122,13 +120,13 @@ function readSubagent(
     const message = asString(record.content);
 
     if (role === "user" && prompt === null) {
-      prompt = message && clip.text(message, LIMITS.maxPromptOrOutputBytes);
+      prompt = message && truncateText(message, LIMITS.maxPromptOrOutputBytes);
       continue;
     }
     const thoughts = asString(record.reasoning) ?? asString(record.thinking);
     if (role !== "assistant" && !thoughts && !record.tool_calls) continue;
 
-    const text = message && clip.text(message, LIMITS.maxPromptOrOutputBytes);
+    const text = message && truncateText(message, LIMITS.maxPromptOrOutputBytes);
     const toolCalls = readToolCalls(record.tool_calls, steps.length);
     const lastCall = toolCalls.at(-1);
     if (thoughts) latestActivity = "Thinking…";
@@ -143,7 +141,7 @@ function readSubagent(
       timestamp: at,
       status: "completed",
       model,
-      thinking: thoughts && clip.text(thoughts, LIMITS.maxThinkingBytes),
+      thinking: thoughts && truncateText(thoughts, LIMITS.maxThinkingBytes),
       text,
       toolCalls,
     });
@@ -181,9 +179,8 @@ function readSubagent(
     },
     prompt,
     finalOutput,
-    steps: clip.list(steps, LIMITS.maxSteps, true),
+    steps: steps.slice(-LIMITS.maxSteps),
     children: [],
-    truncated: clip.truncated,
   };
 }
 
@@ -202,10 +199,8 @@ export async function listKimiSubagents(
       readSubagent(session.home, join(dir, name), parentThreadActive),
     )
     .flatMap((detail) => (detail ? [detail.summary] : []));
-  const capped = capList(sortSubagents(summaries), LIMITS.maxTopLevel);
   return {
-    summaries: capped.items,
-    truncated: capped.truncated,
+    summaries: sortSubagents(summaries).slice(0, LIMITS.maxTopLevel),
     watchPaths: [dir],
     warning: null,
   };

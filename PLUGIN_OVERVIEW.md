@@ -4,7 +4,7 @@ Agents hand work to subagents, and bb folds all of it into one line of the threa
 
 - **A list with live status.** The thread card and the Info tab show each agent as running, done or failed, with how long it worked and how long ago it ended.
 - **A Subagents tab.** Open an agent to follow its thoughts, commands, edits and messages as they come. Once it finishes, the activity folds away and its final answer is what you see.
-- **One click from the thread.** Clicking a subagent in the conversation opens it in the tab instead of unfolding it in place.
+- **One click from the thread.** Clicking a subagent in the conversation opens it in the tab instead of unfolding it in place. So does the "Running background agent" strip above the composer.
 - **Workflows and nested subagents.** Workers open from their parent, and long lists have a filter.
 
 ## Supported agents

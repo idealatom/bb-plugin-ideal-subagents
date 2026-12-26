@@ -4,10 +4,10 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   LIMITS,
-  capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
+  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentStep,
@@ -15,7 +15,6 @@ import {
   type SubagentToolCallStatus,
 } from "../types.js";
 import {
-  Clipper,
   asCount,
   asNumber,
   asRecord,
@@ -195,7 +194,6 @@ function readSteps(
   { db, partTable, partCols }: SessionStore,
   sessionId: string,
   model: string | null,
-  clip: Clipper,
 ): {
   steps: SubagentStep[];
   finalOutput: string | null;
@@ -242,13 +240,13 @@ function readSteps(
     const type = asString(row.type) ?? asString(part.type);
     const text = asString(part.text);
     if (type === "reasoning" && text) {
-      step.thinking = clip.text(
+      step.thinking = truncateText(
         [step.thinking, text].filter(Boolean).join("\n\n"),
         LIMITS.maxThinkingBytes,
       );
       latestActivity = "Thinking…";
     } else if (type === "text" && text) {
-      step.text = clip.text(
+      step.text = truncateText(
         [step.text, text].filter(Boolean).join("\n\n"),
         LIMITS.maxPromptOrOutputBytes,
       );
@@ -274,7 +272,7 @@ function readSteps(
           readTime(row.time_created),
           readTime(row.time_updated),
         ),
-        outputPreview: output && clip.text(output, LIMITS.maxToolOutputBytes),
+        outputPreview: output && truncateText(output, LIMITS.maxToolOutputBytes),
       });
       if (status === "running") step.status = "running";
       latestActivity = summary ? `${name} ${summary}` : name;
@@ -380,12 +378,10 @@ function readDetail(
     rest.length > 0 ? parentId! : null,
     children,
   );
-  const clip = new Clipper();
   const { steps, finalOutput, latestActivity } = readSteps(
     store,
     row.id,
     summary.model,
-    clip,
   );
   if (summary.status === "running") {
     summary.latestActivity = truncateChars(
@@ -397,21 +393,17 @@ function readDetail(
     summary,
     prompt: null,
     finalOutput,
-    steps: clip.list(steps, LIMITS.maxSteps, true),
-    children: clip.list(
-      sortChildSubagents(
-        children.map((child) =>
-          summarizeSession(
-            store,
-            child,
-            row.id,
-            selectChildren(store, child.id, depth + 1, path),
-          ),
+    steps: steps.slice(-LIMITS.maxSteps),
+    children: sortChildSubagents(
+      children.map((child) =>
+        summarizeSession(
+          store,
+          child,
+          row.id,
+          selectChildren(store, child.id, depth + 1, path),
         ),
       ),
-      LIMITS.maxChildren,
-    ),
-    truncated: clip.truncated,
+    ).slice(0, LIMITS.maxChildren),
   };
 }
 
@@ -430,10 +422,8 @@ export async function listOpenCodeSubagents(
       ),
     ),
   );
-  const capped = capList(sortSubagents(value ?? []), LIMITS.maxTopLevel);
   return {
-    summaries: capped.items,
-    truncated: capped.truncated,
+    summaries: sortSubagents(value ?? []).slice(0, LIMITS.maxTopLevel),
     watchPaths: [dirname(dbPath)],
     warning,
   };

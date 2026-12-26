@@ -68,7 +68,6 @@ describe("server.ts orchestrator", () => {
                 tokens: { input: 500, output: 100, cacheRead: 0 },
               },
             ],
-            truncated: false,
             warning: null,
           };
         }
@@ -210,7 +209,6 @@ describe("server.ts orchestrator", () => {
       },
       experimental_callHostRpc: async () => ({
         summaries: [],
-        truncated: false,
         warning: null,
       }),
     });
@@ -288,7 +286,6 @@ describe("server.ts orchestrator", () => {
                 tokens: null,
               },
             ],
-            truncated: false,
             warning: null,
           };
         }
@@ -384,7 +381,6 @@ describe("server.ts orchestrator", () => {
                 tokens: { input: 200, output: 50, cacheRead: 0 },
               },
             ],
-            truncated: false,
             warning: null,
           };
         }

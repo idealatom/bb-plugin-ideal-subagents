@@ -25,7 +25,6 @@ function sampleListResult(): SubagentsListResult {
   return {
     threadId: "thr_1",
     providerId: "agy",
-    truncated: false,
     hostWarning: null,
     subagents: [
       {
@@ -79,7 +78,6 @@ function sampleWorkflowDetail(): SubagentDetailResult {
       summary: wf,
       prompt: "Workflow script: /tmp/analyze.py",
       finalOutput: null,
-      truncated: false,
       steps: [
         {
           index: 1,
@@ -126,7 +124,6 @@ function sampleWorkerDetail(): SubagentDetailResult {
       summary: worker,
       prompt: "Analyze 120 project modules",
       finalOutput: "All 120 modules analyzed cleanly.",
-      truncated: false,
       children: [],
       steps: [
         {
@@ -177,7 +174,6 @@ describe("app.tsx frontend slots", () => {
             threadId: "thr_empty",
             providerId: "agy",
             subagents: [],
-            truncated: false,
             hostWarning: null,
           }),
         },
@@ -306,6 +302,75 @@ describe("app.tsx frontend slots", () => {
     fireEvent.click(rows.getByText(/work-summary/));
     expect(openTab).toHaveBeenCalledTimes(1);
     expect(expandInPlace).toHaveBeenCalledTimes(3);
+    slot.lifecycle.unmount();
+  });
+
+  it("opens a running agent clicked above the composer, and leaves the rest of that strip to bb", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const openTab = vi.fn(() => true);
+    const bbClick = vi.fn();
+    // As bb draws it: alone on one line, or in a list under a toggle.
+    const strip = render(
+      <section aria-label="Background activity" onClick={bbClick}>
+        <div aria-label='Background agent: Check "a\b"'>
+          <span title='Check "a\b"'>Check a</span>
+          <span>4m 17s</span>
+          <button type="button">Stop agent</button>
+        </div>
+        <button type="button" aria-expanded={true}>
+          <span title="Second">Running 2 background activities</span>
+        </button>
+        <div id="thread-background-commands-card-body">
+          {["Second", "npm test", "Finished"].map((title) => (
+            <div key={title}>
+              <span title={title}>{title}</span>
+              <span>time of {title}</span>
+            </div>
+          ))}
+        </div>
+      </section>,
+    );
+    const [running, finished] = sampleListResult().subagents;
+    const slot = renderSlot(
+      app.threadHeaderRows.find((s) => s.id === "visible-thread")!,
+      { threadId: "thr_1", projectId: "proj_1", environment: null },
+      {
+        experimental_panel: { openTab },
+        rpc: {
+          listSubagents: () => ({
+            ...sampleListResult(),
+            subagents: [
+              { ...running!, id: "a", title: 'Check "a\\b"' },
+              { ...running!, id: "b", title: "Second" },
+              { ...finished!, id: "c", title: "Finished" },
+            ],
+          }),
+        },
+      },
+    );
+    await waitFor(() => expect(slot.container.querySelector("style")).toBeTruthy());
+
+    const opened = (text: string) => {
+      openTab.mockClear();
+      bbClick.mockClear();
+      fireEvent.click(strip.getByText(text));
+      expect(bbClick).toHaveBeenCalledTimes(openTab.mock.calls.length ? 0 : 1);
+      return openTab.mock.calls.map(
+        ([tab]: unknown[]) => (tab as { target: { subagentId: string } }).target.subagentId,
+      );
+    };
+    expect(opened("Check a")).toEqual(["a"]);
+    expect(opened("4m 17s")).toEqual(["a"]);
+    expect(opened("Second")).toEqual(["b"]);
+    expect(opened("time of Second")).toEqual(["b"]);
+    for (const other of ["Stop agent", "Running 2 background activities", "npm test", "Finished"]) {
+      expect(opened(other)).toEqual([]);
+    }
+
+    const hovered = slot.container.querySelector("style")!.textContent!.match(/:is\((.*)\) \{/u)![1]!;
+    expect(
+      Array.from(strip.container.querySelectorAll(hovered), (line) => line.textContent),
+    ).toEqual(["Check a4m 17sStop agent", "Secondtime of Second"]);
     slot.lifecycle.unmount();
   });
 
@@ -565,6 +630,45 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
+  it("heads an agent with who it is and how much it did, and says when old steps are missing", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tab = app.tabs.find((t) => t.id === "subagents")!;
+    const result = sampleWorkerDetail();
+    Object.assign(result.detail!.summary, {
+      status: "running",
+      stepCount: 251,
+      toolCallCount: 240,
+      tokens: { input: 12000, output: 1400, cacheRead: 4000 },
+    });
+    const slot = renderSlot(
+      { component: tab.component as React.ComponentType<{ threadId: string; environment: null }> },
+      { threadId: "thr_1", environment: null },
+      {
+        rpc: {
+          listSubagents: () => sampleListResult(),
+          getSubagentDetail: () => result,
+        },
+      },
+    );
+    const heading = await slot.findByRole("heading", { name: "Analyze batch 001" });
+    expect(heading.nextElementSibling?.textContent).toBe(
+      "research · gemini-4-hydrogen-tiered-high",
+    );
+    const counts = Array.from(slot.container.querySelectorAll("dl > div"));
+    expect(
+      counts.map((count) => [
+        count.querySelector("dd")?.textContent,
+        count.querySelector("dt")?.textContent,
+        count.getAttribute("title"),
+      ]),
+    ).toEqual([
+      ["240", "tool calls", null],
+      ["13.4k", "tokens", "12.0k in · 1.4k out · 4.0k cached"],
+    ]);
+    expect(slot.getByText("The last 1 of 251 steps")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
+
   it("clears stale Thread A data on thread switch and formats unknown status & partial tokens cleanly (Important #4 & Minor #8)", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const infoSlot = app.threadInfoSections.find((s) => s.id === "subagents")!;
@@ -578,7 +682,6 @@ describe("app.tsx frontend slots", () => {
           listSubagents: () => ({
             threadId: "thr_unknown",
             providerId: "agy",
-            truncated: false,
             hostWarning: null,
             subagents: [
               {

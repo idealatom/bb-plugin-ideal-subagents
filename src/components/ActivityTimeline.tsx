@@ -4,7 +4,11 @@ import {
   experimental_Icon as BbIcon,
 } from "@get-bb/plugin-sdk/app";
 import { cn } from "./cn.js";
-import type { SubagentDetail, SubagentToolCall } from "../types.js";
+import {
+  LIMITS,
+  type SubagentDetail,
+  type SubagentToolCall,
+} from "../types.js";
 import { Duration } from "./Duration.js";
 import { formatDuration } from "./format.js";
 
@@ -244,6 +248,11 @@ export function ActivityTimeline({
       }
     >
       <div className={cn(NESTED_LINE, "flex flex-col gap-0.5")}>
+        {summary.stepCount > LIMITS.maxSteps && (
+          <p className="py-1 text-xs text-subtle-foreground">
+            The last {steps.length} of {summary.stepCount} steps
+          </p>
+        )}
         {steps.map((step, position) => (
           <div
             key={`${step.turnIndex}-${step.index}`}

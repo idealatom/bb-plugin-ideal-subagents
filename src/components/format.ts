@@ -3,11 +3,7 @@ import {
   type JsonValue,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import type {
-  SubagentSource,
-  SubagentStatus,
-  SubagentTokens,
-} from "../types.js";
+import type { SubagentStatus, SubagentTokens } from "../types.js";
 
 export interface SubagentTabTarget {
   [key: string]: JsonValue;
@@ -116,26 +112,8 @@ export async function copyWithToast(text: string, what: string): Promise<void> {
   }
 }
 
-export function formatTokensSummary(tokens: SubagentTokens | null): string | null {
-  if (!tokens) return null;
-  const total = tokens.total ?? (tokens.input ?? 0) + (tokens.output ?? 0);
-  if (total <= 0) return null;
-  return `${formatCompactCount(total)} tok`;
-}
-
-export function formatSourceLabel(source: SubagentSource): string {
-  switch (source) {
-    case "agy":
-      return "Antigravity";
-    case "opencode":
-      return "OpenCode";
-    case "kimi-code":
-      return "Kimi Code";
-    case "zcode":
-      return "ZCode";
-    case "bb-events":
-      return "Native";
-  }
+export function totalTokens(tokens: SubagentTokens | null): number {
+  return tokens?.total ?? (tokens?.input ?? 0) + (tokens?.output ?? 0);
 }
 
 export function formatStatusLabel(status: SubagentStatus): string {

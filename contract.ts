@@ -21,7 +21,6 @@ export type HostProviderKind = z.infer<typeof hostProviderKindSchema>;
 const hostListOutputSchema = z
   .object({
     summaries: z.array(subagentSummarySchema),
-    truncated: z.boolean(),
     warning: z.string().nullable(),
   })
   .strict();

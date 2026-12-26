@@ -12,10 +12,11 @@ import {
 import type { SubagentSummary } from "../types.js";
 import {
   SUBAGENTS_TAB_REF,
+  formatCompactCount,
   formatCount,
   formatDuration,
   formatTimeAgo,
-  formatTokensSummary,
+  totalTokens,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
 import { useNow, useSubagentsList } from "./useSubagents.js";
@@ -45,8 +46,8 @@ function describeWork(item: SubagentSummary): string {
   } else if (item.stepCount > 0) {
     parts.push(formatCount(item.stepCount, "step"));
   }
-  const tokens = formatTokensSummary(item.tokens);
-  if (tokens) parts.push(tokens);
+  const tokens = totalTokens(item.tokens);
+  if (tokens > 0) parts.push(`${formatCompactCount(tokens)} tok`);
   return parts.join(" · ");
 }
 

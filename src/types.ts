@@ -109,7 +109,6 @@ export const subagentDetailSchema = z
     finalOutput: z.string().nullable(),
     steps: z.array(subagentStepSchema),
     children: z.array(subagentSummarySchema),
-    truncated: z.boolean(),
   })
   .strict();
 export type SubagentDetail = z.infer<typeof subagentDetailSchema>;
@@ -119,7 +118,6 @@ export const subagentsListResultSchema = z
     threadId: z.string().min(1),
     providerId: z.string().nullable(),
     subagents: z.array(subagentSummarySchema),
-    truncated: z.boolean(),
     hostWarning: z.string().nullable(),
   })
   .strict();
@@ -142,25 +140,13 @@ const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
  * splitting a character. The result is a string of its own: a slice would keep
  * the whole original in memory.
  */
-export function truncateText(
-  text: string,
-  maxBytes: number,
-): { value: string; truncated: boolean } {
-  if (maxBytes <= 0) {
-    return { value: "", truncated: text.length > 0 };
-  }
-  if (textEncoder.encode(text).byteLength <= maxBytes) {
-    return { value: text, truncated: false };
-  }
+export function truncateText(text: string, maxBytes: number): string {
+  if (textEncoder.encode(text).byteLength <= maxBytes) return text;
   const suffix = "…";
   const suffixBytes = textEncoder.encode(suffix).byteLength;
-  const kept = new Uint8Array(Math.max(0, maxBytes - suffixBytes));
+  const kept = new Uint8Array(maxBytes - suffixBytes);
   const { written } = textEncoder.encodeInto(text, kept);
-  return {
-    value:
-      written > 0 ? textDecoder.decode(kept.subarray(0, written)) + suffix : "",
-    truncated: true,
-  };
+  return textDecoder.decode(kept.subarray(0, written)) + suffix;
 }
 
 export function truncateChars(text: string, maxChars: number): string {
@@ -203,18 +189,4 @@ export function sortChildSubagents(
     if (timeDiff !== 0) return timeDiff;
     return a.id.localeCompare(b.id);
   });
-}
-
-export function capList<T>(
-  items: readonly T[],
-  max: number,
-  keepTail = false,
-): { items: T[]; truncated: boolean } {
-  if (items.length <= max) {
-    return { items: [...items], truncated: false };
-  }
-  return {
-    items: keepTail ? items.slice(items.length - max) : items.slice(0, max),
-    truncated: true,
-  };
 }

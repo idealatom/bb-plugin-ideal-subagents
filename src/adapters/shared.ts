@@ -1,8 +1,6 @@
 import { lstatSync, realpathSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
-  capList,
-  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentSummary,
@@ -10,7 +8,6 @@ import {
 
 export interface HostListResult {
   summaries: SubagentSummary[];
-  truncated: boolean;
   /** Files and folders whose changes mean the list has to be read again. */
   watchPaths: string[];
   warning: string | null;
@@ -22,7 +19,7 @@ export interface HostDetailResult {
 }
 
 export function emptyList(watchPaths: string[] = []): HostListResult {
-  return { summaries: [], truncated: false, watchPaths, warning: null };
+  return { summaries: [], watchPaths, warning: null };
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
@@ -79,23 +76,6 @@ export function elapsedMs(
   if (startedAt === null || finishedAt === null) return null;
   const ms = Date.parse(finishedAt) - Date.parse(startedAt);
   return Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : null;
-}
-
-/** Cuts content to its limits and remembers whether anything was cut. */
-export class Clipper {
-  truncated = false;
-
-  text(text: string, maxBytes: number): string {
-    const result = truncateText(text, maxBytes);
-    this.truncated ||= result.truncated;
-    return result.value;
-  }
-
-  list<T>(items: readonly T[], max: number, keepTail = false): T[] {
-    const result = capList(items, max, keepTail);
-    this.truncated ||= result.truncated;
-    return result.items;
-  }
 }
 
 /** What is at the path; null when that is nothing, or nothing we may see. */

@@ -10,16 +10,15 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import {
   LIMITS,
-  capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
+  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentSummary,
 } from "../types.js";
 import {
-  Clipper,
   asCount,
   asRecord,
   asString,
@@ -127,7 +126,7 @@ function mapZcodeStatus(raw: unknown): SubagentStatus {
 function readBoundedPrefix(
   filePath: string,
   maxReadBytes: number,
-): { text: string; exceededFile: boolean } | null {
+): string | null {
   let fd: number | null = null;
   try {
     const st = statSync(filePath);
@@ -141,8 +140,7 @@ function readBoundedPrefix(
       if (n <= 0) break;
       offset += n;
     }
-    const text = buf.subarray(0, offset).toString("utf8");
-    return { text, exceededFile: st.size > offset };
+    return buf.subarray(0, offset).toString("utf8");
   } catch {
     return null;
   } finally {
@@ -159,7 +157,7 @@ function readBoundedPrefix(
 function readAgentOutput(
   metaDir: string,
   meta: Record<string, unknown>,
-): { text: string; exceededFile: boolean } | null {
+): string | null {
   const candidates = [
     asString(meta.outputFile),
     asString(meta.taskOutputFile),
@@ -172,8 +170,8 @@ function readAgentOutput(
       ? rawCandidate
       : join(metaDir, rawCandidate);
     if (!isConfinedPath(metaDir, c)) continue;
-    const res = readBoundedPrefix(c, OUTPUT_READ_BUFFER_BYTES);
-    if (res && res.text.trim() !== "") return res;
+    const output = asString(readBoundedPrefix(c, OUTPUT_READ_BUFFER_BYTES));
+    if (output) return output;
   }
   return null;
 }
@@ -211,10 +209,9 @@ function parseZcodeAgentDir(
   if (!meta) return null;
 
   const agentId = normalizeAgentId(meta.agentId, id);
-  const clip = new Clipper();
   const promptRaw = asString(meta.prompt);
   const prompt =
-    promptRaw && clip.text(promptRaw, LIMITS.maxPromptOrOutputBytes);
+    promptRaw && truncateText(promptRaw, LIMITS.maxPromptOrOutputBytes);
 
   const profile = asRecord(meta.profileSnapshot);
   const subagentType = asString(profile?.name) ?? asString(meta.profileId);
@@ -293,7 +290,6 @@ function parseZcodeAgentDir(
       finalOutput: null,
       steps: [],
       children: [],
-      truncated: clip.truncated,
     },
     dirSuffix: id,
     agentDir,
@@ -398,10 +394,10 @@ function loadZcodeAgents(
     parentParsed.detail.summary.runningChildCount = children.filter(
       (c) => c.status === "running",
     ).length;
-    const sortedChildren = sortChildSubagents(children);
-    const cappedChildren = capList(sortedChildren, LIMITS.maxChildren);
-    parentParsed.detail.children = cappedChildren.items;
-    if (cappedChildren.truncated) parentParsed.detail.truncated = true;
+    parentParsed.detail.children = sortChildSubagents(children).slice(
+      0,
+      LIMITS.maxChildren,
+    );
   }
 
   return parsedMap;
@@ -418,10 +414,8 @@ export async function listZcodeSubagents(
   const topLevel = Array.from(agents.values())
     .map((agent) => agent.detail.summary)
     .filter((summary) => summary.parentId === null);
-  const capped = capList(sortSubagents(topLevel), LIMITS.maxTopLevel);
   return {
-    summaries: capped.items,
-    truncated: capped.truncated,
+    summaries: sortSubagents(topLevel).slice(0, LIMITS.maxTopLevel),
     watchPaths: [agentsDir],
     warning: null,
   };
@@ -445,15 +439,8 @@ export async function getZcodeSubagentDetail(
   if (!key) return null;
 
   const target = parsedMap.get(key)!;
-  const outputRes = readAgentOutput(target.agentDir, target.meta);
-  if (outputRes) {
-    const clip = new Clipper();
-    target.detail.finalOutput = clip.text(
-      outputRes.text,
-      LIMITS.maxPromptOrOutputBytes,
-    );
-    target.detail.truncated ||= clip.truncated || outputRes.exceededFile;
-  }
-
+  const output = readAgentOutput(target.agentDir, target.meta);
+  target.detail.finalOutput =
+    output && truncateText(output, LIMITS.maxPromptOrOutputBytes);
   return target.detail;
 }

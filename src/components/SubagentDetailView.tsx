@@ -7,57 +7,78 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { SubagentDetail, SubagentSummary } from "../types.js";
 import { ActivityTimeline, TimelineRow } from "./ActivityTimeline.js";
-import { Duration } from "./Duration.js";
 import {
   TASK_PROMPT_TAB_REF,
   copyWithToast,
   formatCompactCount,
-  formatCount,
-  formatSourceLabel,
-  formatStatusLabel,
+  totalTokens,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
 import { TaskPromptSection, makePromptFilename } from "./TaskPromptViewer.js";
 
 const FILTER_FROM_CHILDREN = 7;
 
-function Header({ detail }: { detail: SubagentDetail }) {
-  const { summary } = detail;
-  const { tokens } = summary;
-  const tokenCounts = [
-    { count: tokens?.total, unit: "tokens" },
-    { count: tokens?.input, unit: "in" },
-    { count: tokens?.output, unit: "out" },
-    { count: tokens?.cacheRead || null, unit: "cache" },
-  ]
-    .filter(({ count }) => count != null)
-    .map(({ count, unit }) => `${formatCompactCount(count!)} ${unit}`);
-  const facts = [
-    formatStatusLabel(summary.status),
-    formatSourceLabel(summary.source),
-    summary.subagentType,
-    summary.model,
-    formatCount(summary.stepCount, "step"),
-    summary.toolCallCount > 0 && formatCount(summary.toolCallCount, "tool"),
-    <Duration of={summary} />,
-    tokenCounts.join(" · "),
-    detail.truncated && "(truncated)",
-  ].filter(Boolean);
+function Stat({
+  value,
+  unit,
+  title,
+}: {
+  value: string;
+  unit: string;
+  title?: string;
+}) {
   return (
-    <div>
-      <div className="flex items-center gap-2">
-        <StatusIcon status={summary.status} />
-        <h3 className="truncate text-sm font-medium text-foreground">
-          {summary.title}
-        </h3>
+    <div className="flex flex-col-reverse text-right" title={title}>
+      <dt className="text-xs leading-4 text-subtle-foreground">{unit}</dt>
+      <dd className="text-sm font-medium leading-5 tabular-nums text-foreground">
+        {value}
+      </dd>
+    </div>
+  );
+}
+
+/** Who the agent is, and beside it how much it did; its time heads the activity. */
+function Header({ summary }: { summary: SubagentSummary }) {
+  const { title, subagentType, model, toolCallCount, tokens } = summary;
+  const tokenCount = totalTokens(tokens);
+  const tokenParts = [
+    { count: tokens?.input, kind: "in" },
+    { count: tokens?.output, kind: "out" },
+    { count: tokens?.cacheRead, kind: "cached" },
+  ].flatMap(({ count, kind }) =>
+    count ? [`${formatCompactCount(count)} ${kind}`] : [],
+  );
+  return (
+    <div className="flex justify-between gap-6">
+      <div className="flex min-w-0 gap-2">
+        <StatusIcon status={summary.status} className="mt-[3px]" />
+        <div className="min-w-0">
+          <h3
+            className="truncate text-sm font-medium leading-5 text-foreground"
+            title={title}
+          >
+            {title}
+          </h3>
+          <p className="truncate text-xs leading-4 text-subtle-foreground">
+            {[subagentType, model].filter(Boolean).join(" · ")}
+          </p>
+        </div>
       </div>
-      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-subtle-foreground">
-        {facts.map((fact, position) => (
-          <span key={position} className="empty:hidden">
-            {fact}
-          </span>
-        ))}
-      </div>
+      <dl className="flex shrink-0 gap-5">
+        {toolCallCount > 0 && (
+          <Stat
+            value={formatCompactCount(toolCallCount)}
+            unit={toolCallCount === 1 ? "tool call" : "tool calls"}
+          />
+        )}
+        {tokenCount > 0 && (
+          <Stat
+            value={formatCompactCount(tokenCount)}
+            unit="tokens"
+            title={tokenParts.join(" · ")}
+          />
+        )}
+      </dl>
     </div>
   );
 }
@@ -185,7 +206,7 @@ export function SubagentDetailView({
   const finalOutput = summary.status === "running" ? null : detail.finalOutput;
   return (
     <>
-      <Header detail={detail} />
+      <Header summary={summary} />
       {prompt && (
         <TaskPromptSection
           subagentId={summary.id}

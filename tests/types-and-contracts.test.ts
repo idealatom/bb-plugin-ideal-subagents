@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   LIMITS,
-  capList,
   sortSubagents,
   subagentDetailSchema,
   subagentSummarySchema,
@@ -47,14 +46,12 @@ describe("src/types.ts helpers & bounds", () => {
   it("truncates UTF-8 multibyte text cleanly within maxBytes", () => {
     const cyrillic = "Привет мир 🚀 ".repeat(50);
     const res = truncateText(cyrillic, 64);
-    expect(res.truncated).toBe(true);
-    expect(Buffer.byteLength(res.value, "utf8")).toBeLessThanOrEqual(64);
+    expect(Buffer.byteLength(res, "utf8")).toBeLessThanOrEqual(64);
+    expect(res).toMatch(/^Привет.*…$/u);
     // Must not contain U+FFFD replacement char from broken surrogates
-    expect(res.value).not.toContain("\uFFFD");
+    expect(res).not.toContain("\uFFFD");
 
-    const short = truncateText("hello", 64);
-    expect(short.truncated).toBe(false);
-    expect(short.value).toBe("hello");
+    expect(truncateText("hello", 64)).toBe("hello");
   });
 
   it("sorts running subagents first, then newest startedAt descending", () => {
@@ -73,24 +70,6 @@ describe("src/types.ts helpers & bounds", () => {
       "fail-mid",
       "done-old",
     ]);
-  });
-
-  it("caps lists from head or tail and marks truncated", () => {
-    const nums = Array.from({ length: 250 }, (_, i) => i + 1);
-    const head = capList(nums, 100);
-    expect(head.truncated).toBe(true);
-    expect(head.items).toHaveLength(100);
-    expect(head.items[0]).toBe(1);
-
-    const tail = capList(nums, 200, true);
-    expect(tail.truncated).toBe(true);
-    expect(tail.items).toHaveLength(200);
-    expect(tail.items[0]).toBe(51);
-    expect(tail.items[199]).toBe(250);
-
-    const small = capList([1, 2, 3], 10);
-    expect(small.truncated).toBe(false);
-    expect(small.items).toEqual([1, 2, 3]);
   });
 
   it("validates SubagentSummary and SubagentDetail schemas strictly", () => {
@@ -123,7 +102,6 @@ describe("src/types.ts helpers & bounds", () => {
         },
       ],
       children: [],
-      truncated: false,
     };
     expect(subagentDetailSchema.parse(detail)).toEqual(detail);
     expect(() =>

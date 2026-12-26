@@ -50,7 +50,7 @@ The thread card and the Info tab list the agents with one status icon, how long 
 
 ### One click from the thread
 
-Click an agent in the thread to open it in the Subagents tab, instead of expanding it in place. While it works, you see its thoughts, commands and messages as they come.
+Click an agent in the thread to open it in the Subagents tab, instead of expanding it in place. The "Running background agent" strip above the composer opens it too. While it works, you see its thoughts, commands and messages as they come.
 
 <img src="screenshots/overview.png" alt="A bb thread with four subagents on the left, and the Subagents tab on the right showing one of them at work: its thoughts, edits and a failed test run" width="100%">
 
@@ -105,9 +105,10 @@ bb plugin install .
 <details>
 <summary>What relies on bb internals</summary>
 
-bb has no public API for these two, so an update of bb may break them without affecting the rest:
+bb has no public API for these three, so an update of bb may break them without affecting the rest:
 
 - Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`VisibleThread.tsx`).
+- An agent's line in the strip above the composer is recognised by its label and title, and made to look clickable (`VisibleThread.tsx`).
 - The icon in the section heading is passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
 
 </details>

@@ -1,9 +1,9 @@
 import {
   LIMITS,
-  capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
+  truncateText,
   type SubagentDetail,
   type SubagentKind,
   type SubagentStatus,
@@ -21,7 +21,7 @@ import {
   type ThreadEvent,
   type WorkflowWorker,
 } from "./bb-event-items.js";
-import { Clipper, asCount, asString, elapsedMs, toIso } from "./shared.js";
+import { asCount, asString, elapsedMs, toIso } from "./shared.js";
 
 interface Usage {
   durationMs: number | null;
@@ -54,7 +54,6 @@ interface Agent {
   stepCount: number;
   toolCallCount: number;
   latestActivity: string;
-  clip: Clipper;
 }
 
 /** A call that launched or resumed an agent, as that agent's turn. */
@@ -82,7 +81,7 @@ function settle(
 
 function setOutput(agent: Agent, output: string | undefined): void {
   if (!output?.trim()) return;
-  agent.finalOutput = agent.clip.text(output, LIMITS.maxPromptOrOutputBytes);
+  agent.finalOutput = truncateText(output, LIMITS.maxPromptOrOutputBytes);
 }
 
 function recordUsage(
@@ -133,7 +132,6 @@ function openStep(
     // Its end is yet to come, and has to find it.
     if (old.status === "running") continue;
     agent.steps.delete(oldKey);
-    agent.clip.truncated = true;
   }
   return step;
 }
@@ -223,7 +221,6 @@ export class SubagentReducer {
         stepCount: 0,
         toolCallCount: 0,
         latestActivity: "Running…",
-        clip: new Clipper(),
       };
       this.agents.set(id, agent);
     }
@@ -241,13 +238,13 @@ export class SubagentReducer {
   }
 
   private setThinking({ agent }: Call, step: SubagentStep, text: string): void {
-    step.thinking = agent.clip.text(text, LIMITS.maxThinkingBytes);
+    step.thinking = truncateText(text, LIMITS.maxThinkingBytes);
     agent.latestActivity = "Thinking…";
   }
 
   private setMessage(call: Call, step: SubagentStep, text: string): void {
     const { agent } = call;
-    step.text = agent.clip.text(text, LIMITS.maxPromptOrOutputBytes);
+    step.text = truncateText(text, LIMITS.maxPromptOrOutputBytes);
     if (!agent.handedBack.has(call.id)) agent.finalOutput = step.text;
     agent.latestActivity = "Responding…";
   }
@@ -356,7 +353,7 @@ export class SubagentReducer {
     agent.model = worker.model;
     agent.toolCallCount = asCount(worker.toolCalls) ?? agent.toolCallCount;
     agent.prompt ??= worker.promptPreview
-      ? agent.clip.text(worker.promptPreview, LIMITS.maxPromptOrOutputBytes)
+      ? truncateText(worker.promptPreview, LIMITS.maxPromptOrOutputBytes)
       : null;
     setOutput(agent, worker.resultPreview ?? worker.error);
     recordUsage(agent, agent.id, worker.durationMs, worker.tokens);
@@ -420,7 +417,7 @@ export class SubagentReducer {
     const summary = handback ?? summarizeTool(item);
     const output = readToolOutput(item);
     const outputPreview =
-      output && agent.clip.text(output, LIMITS.maxToolOutputBytes);
+      output && truncateText(output, LIMITS.maxToolOutputBytes);
     const exitCode =
       item.type === "commandExecution" ? (item.exitCode ?? null) : null;
 
@@ -474,12 +471,8 @@ export class SubagentReducer {
   }
 
   /** The agents the thread launched itself. */
-  list(): { summaries: SubagentSummary[]; truncated: boolean } {
-    const { items, truncated } = capList(
-      sortSubagents(this.summariesUnder(null)),
-      LIMITS.maxTopLevel,
-    );
-    return { summaries: items, truncated };
+  list(): SubagentSummary[] {
+    return sortSubagents(this.summariesUnder(null)).slice(0, LIMITS.maxTopLevel);
   }
 
   /** The agent that a call in the thread launched or resumed, or `id` itself. */
@@ -491,17 +484,15 @@ export class SubagentReducer {
   detail(id: string): SubagentDetail | null {
     const agent = this.agents.get(id);
     if (!agent) return null;
-    const children = capList(
-      sortChildSubagents(this.summariesUnder(id)),
-      LIMITS.maxChildren,
-    );
     return {
       summary: this.summarize(agent),
       prompt: agent.prompt,
       finalOutput: agent.finalOutput,
       steps: structuredClone([...agent.steps.values()]),
-      children: children.items,
-      truncated: agent.clip.truncated || children.truncated,
+      children: sortChildSubagents(this.summariesUnder(id)).slice(
+        0,
+        LIMITS.maxChildren,
+      ),
     };
   }
 

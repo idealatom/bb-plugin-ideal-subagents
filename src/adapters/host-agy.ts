@@ -1,9 +1,9 @@
 import {
   LIMITS,
-  capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
+  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentStep,
@@ -32,7 +32,6 @@ import {
   type WorkflowCall,
 } from "./agy-transcript.js";
 import {
-  Clipper,
   asCount,
   asString,
   elapsedMs,
@@ -105,7 +104,7 @@ function isWorkflow(node: Node): node is Node<WorkflowCall> {
 
 function nodesBelow(source: Source, node: Node): Node[] {
   if (isWorkflow(node)) {
-    return readWorkflowLog(source, node, new Clipper()).workers;
+    return readWorkflowLog(source, node).workers;
   }
   const subagent = node as Node<SubagentCall>;
   const lines = readTranscript(source.brainRoot, subagent.call.logPath);
@@ -191,7 +190,6 @@ function readProgress(
   { brainRoot }: Source,
   call: SubagentCall,
   lines: readonly TranscriptLine[],
-  clip: Clipper,
 ): Progress {
   const progress: Progress = {
     steps: [],
@@ -236,7 +234,7 @@ function readProgress(
       summary,
       status,
       durationMs,
-      outputPreview: text && clip.text(text, LIMITS.maxToolOutputBytes),
+      outputPreview: text && truncateText(text, LIMITS.maxToolOutputBytes),
     };
   };
 
@@ -266,8 +264,8 @@ function readProgress(
       timestamp: line.created_at ?? null,
       status: "completed",
       model: progress.model,
-      thinking: thinking && clip.text(thinking.trim(), LIMITS.maxThinkingBytes),
-      text: text && clip.text(text.trim(), LIMITS.maxPromptOrOutputBytes),
+      thinking: thinking && truncateText(thinking.trim(), LIMITS.maxThinkingBytes),
+      text: text && truncateText(text.trim(), LIMITS.maxPromptOrOutputBytes),
       toolCalls: (line.tool_calls ?? []).map((_, position) =>
         readToolCall(line, lineIndex, position, outputs[position]),
       ),
@@ -318,9 +316,8 @@ function chooseOutput(
 
 function buildSubagent(source: Source, node: Node<SubagentCall>): Built {
   const { call, message } = node;
-  const clip = new Clipper();
   const lines = readTranscript(source.brainRoot, call.logPath);
-  const progress = readProgress(source, call, lines, clip);
+  const progress = readProgress(source, call, lines);
   const { steps } = progress;
   const output = chooseOutput(progress, message);
   const children = belowSubagent(source, node, lines).map((child) =>
@@ -366,11 +363,10 @@ function buildSubagent(source: Source, node: Node<SubagentCall>): Built {
         tokens: progress.tokens,
       },
       prompt:
-        call.prompt && clip.text(call.prompt, LIMITS.maxPromptOrOutputBytes),
-      finalOutput: output && clip.text(output, LIMITS.maxPromptOrOutputBytes),
-      steps: clip.list(steps, LIMITS.maxSteps, true),
-      children: clip.list(sortChildSubagents(childSummaries), LIMITS.maxChildren),
-      truncated: clip.truncated,
+        call.prompt && truncateText(call.prompt, LIMITS.maxPromptOrOutputBytes),
+      finalOutput: output && truncateText(output, LIMITS.maxPromptOrOutputBytes),
+      steps: steps.slice(-LIMITS.maxSteps),
+      children: sortChildSubagents(childSummaries).slice(0, LIMITS.maxChildren),
     },
     watchPaths: [call.logPath, ...children.flatMap((child) => child.watchPaths)],
   };
@@ -400,7 +396,6 @@ interface WorkflowLog {
 function readWorkflowLog(
   { brainRoot }: Source,
   { call, depth, ancestors }: Node<WorkflowCall>,
-  clip: Clipper,
 ): WorkflowLog {
   const text = readConfined(brainRoot, call.logPath) ?? "";
   const [progress = "", ...output] = text.split(/^[ \t]*Output:[ \t]*\r?$/mu);
@@ -449,7 +444,7 @@ function readWorkflowLog(
       status: failed ? "failed" : "completed",
       model: null,
       thinking: null,
-      text: clip.text(line.replace(/^-\s+/u, ""), LIMITS.maxThinkingBytes),
+      text: truncateText(line.replace(/^-\s+/u, ""), LIMITS.maxThinkingBytes),
       toolCalls: [],
     });
   }
@@ -487,8 +482,7 @@ function summarizeWorker({ call, message }: Node<SubagentCall>): SubagentSummary
 
 function buildWorkflow(source: Source, node: Node<WorkflowCall>): Built {
   const { call, message } = node;
-  const clip = new Clipper();
-  const log = readWorkflowLog(source, node, clip);
+  const log = readWorkflowLog(source, node);
   const output = log.output ?? message?.content ?? null;
   const workers = log.workers.map(summarizeWorker);
   const status: SubagentStatus = log.failed
@@ -527,10 +521,9 @@ function buildWorkflow(source: Source, node: Node<WorkflowCall>): Built {
       },
       prompt: call.scriptPath && `Workflow script: ${call.scriptPath}`,
       finalOutput:
-        output && clip.text(output.trim(), LIMITS.maxPromptOrOutputBytes),
-      steps: clip.list(log.steps, LIMITS.maxSteps, true),
-      children: clip.list(sortChildSubagents(workers), LIMITS.maxChildren),
-      truncated: clip.truncated,
+        output && truncateText(output.trim(), LIMITS.maxPromptOrOutputBytes),
+      steps: log.steps.slice(-LIMITS.maxSteps),
+      children: sortChildSubagents(workers).slice(0, LIMITS.maxChildren),
     },
     watchPaths: [call.logPath],
   };
@@ -557,13 +550,11 @@ export async function listAgySubagents(
   const built = launchedByThread(source, providerThreadId).map((node) =>
     build(source, node),
   );
-  const { items, truncated } = capList(
-    sortSubagents(built.map(({ detail }) => detail.summary)),
-    LIMITS.maxTopLevel,
-  );
   return {
-    summaries: items,
-    truncated,
+    summaries: sortSubagents(built.map(({ detail }) => detail.summary)).slice(
+      0,
+      LIMITS.maxTopLevel,
+    ),
     watchPaths: [
       transcript,
       messagesPath(brainRoot, providerThreadId),
