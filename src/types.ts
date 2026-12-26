@@ -135,10 +135,12 @@ export const subagentDetailResultSchema = z
 export type SubagentDetailResult = z.infer<typeof subagentDetailResultSchema>;
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
- * Truncates a string so its UTF-8 encoding does not exceed `maxBytes`,
- * advancing strictly by Unicode code points so surrogate pairs are never split.
+ * Truncates a string so its UTF-8 encoding does not exceed `maxBytes`, never
+ * splitting a character. The result is a string of its own: a slice would keep
+ * the whole original in memory.
  */
 export function truncateText(
   text: string,
@@ -152,17 +154,11 @@ export function truncateText(
   }
   const suffix = "…";
   const suffixBytes = textEncoder.encode(suffix).byteLength;
-  const budget = Math.max(0, maxBytes - suffixBytes);
-  let used = 0;
-  let endIndex = 0;
-  for (const ch of text) {
-    const chBytes = textEncoder.encode(ch).byteLength;
-    if (used + chBytes > budget) break;
-    used += chBytes;
-    endIndex += ch.length;
-  }
+  const kept = new Uint8Array(Math.max(0, maxBytes - suffixBytes));
+  const { written } = textEncoder.encodeInto(text, kept);
   return {
-    value: endIndex > 0 ? text.slice(0, endIndex) + suffix : "",
+    value:
+      written > 0 ? textDecoder.decode(kept.subarray(0, written)) + suffix : "",
     truncated: true,
   };
 }

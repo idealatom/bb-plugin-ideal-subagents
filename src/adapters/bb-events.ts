@@ -370,17 +370,15 @@ export class SubagentReducer {
     at: string,
     completed: boolean,
   ): void {
-    if (!completed) this.reasoningStartedAt.set(item.id, at);
+    const startedAt = this.reasoningStartedAt.get(item.id) ?? null;
+    if (completed) this.reasoningStartedAt.delete(item.id);
+    else this.reasoningStartedAt.set(item.id, at);
     const text = readReasoning(item);
     const key = `reason:${item.id}`;
     const step = this.openTextStep(call, key, text, at, completed);
     if (!step) return;
     this.setThinking(call, step, text);
-    if (completed) {
-      const startedAt = this.reasoningStartedAt.get(item.id) ?? null;
-      step.thinkingMs = elapsedMs(startedAt, at);
-      this.reasoningStartedAt.delete(item.id);
-    }
+    if (completed) step.thinkingMs = elapsedMs(startedAt, at);
   }
 
   /** The step of a thought or a message; one that never got text has none. */
