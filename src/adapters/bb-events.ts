@@ -77,6 +77,27 @@ function settle(
   agent.status = status;
   agent.finishedAt = at ?? agent.finishedAt;
   agent.latestActivity = status === "failed" ? "Failed" : "Completed";
+  for (const step of agent.steps.values()) {
+    for (const part of [step, ...step.toolCalls]) {
+      if (part.status === "running") part.status = status;
+    }
+  }
+}
+
+/** Goes by what a background task that runs the agent says of itself. */
+function followTask(
+  agent: Agent,
+  { id, taskStatus }: ItemOf<"backgroundTask">,
+  at: string,
+): void {
+  const status = STATUS[taskStatus];
+  if (status === "running") {
+    agent.liveTaskIds.add(id);
+    run(agent);
+  } else {
+    agent.liveTaskIds.delete(id);
+    if (agent.liveTaskIds.size === 0) settle(agent, status, at);
+  }
 }
 
 function setOutput(agent: Agent, output: string | undefined): void {
@@ -140,6 +161,8 @@ function openStep(
 export class SubagentReducer {
   private readonly agents = new Map<string, Agent>();
   private readonly calls = new Map<string, Call>();
+  /** The call that each item still open began under. */
+  private readonly callByItem = new Map<string, Call>();
   /** An agent keeps its familyId when a later message resumes it. */
   private readonly agentByFamily = new Map<string, Agent>();
   private readonly reasoningStartedAt = new Map<string, string>();
@@ -150,7 +173,7 @@ export class SubagentReducer {
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta":
       case "item/agentMessage/delta": {
-        const call = this.calls.get(data.parentToolCallId ?? "");
+        const call = this.callOf(data.itemId, data.parentToolCallId);
         if (!call || data.delta === "") return;
         if (type === "item/agentMessage/delta") {
           const step = openStep(call, `msg:${data.itemId}`, at, "running");
@@ -168,11 +191,41 @@ export class SubagentReducer {
       case "item/backgroundTask/progress":
       case "item/backgroundTask/completed":
         this.applyItem(data.item, at, type === "item/completed");
+        return;
+      case "turn/completed":
+        if (data.status === "interrupted") this.interrupt(at);
     }
   }
 
+  /** Ends the agents that an interrupted turn stopped: they never say so. */
+  private interrupt(at: string): void {
+    for (const agent of this.agents.values()) {
+      if (agent.status !== "running" || this.isInBackground(agent)) continue;
+      settle(agent, "failed", at);
+    }
+  }
+
+  /** Whether a background task runs the agent or one above it, turn or no turn. */
+  private isInBackground({ liveTaskIds, parentId }: Agent): boolean {
+    const parent = this.agents.get(parentId ?? "");
+    return liveTaskIds.size > 0 || (!!parent && this.isInBackground(parent));
+  }
+
+  /**
+   * The call that an item belongs to: the one it began under. bb names a later
+   * one once the agent got another message, and may never show that call itself,
+   * so this is also how such a call turns out to be the agent's.
+   */
+  private callOf(itemId: string, parentId: string | undefined): Call | undefined {
+    const began = this.callByItem.get(itemId);
+    if (began && parentId) this.recordCall(began.agent, parentId);
+    return began ?? this.calls.get(parentId ?? "");
+  }
+
   private applyItem(item: EventItem, at: string, completed: boolean): void {
-    const call = this.calls.get(item.parentToolCallId ?? "");
+    const call = this.callOf(item.id, item.parentToolCallId);
+    if (completed) this.callByItem.delete(item.id);
+    else if (call) this.callByItem.set(item.id, call);
     if (item.type === "delegation") {
       this.applyDelegation(item, call?.agent ?? null, at);
     } else if (item.type === "backgroundTask") {
@@ -304,14 +357,7 @@ export class SubagentReducer {
     if (!agent.finalOutput && !agent.handedBack.has(id)) {
       setOutput(agent, item.summary);
     }
-    const status = STATUS[item.taskStatus];
-    if (status === "running") {
-      agent.liveTaskIds.add(item.id);
-      run(agent);
-    } else {
-      agent.liveTaskIds.delete(item.id);
-      if (agent.liveTaskIds.size === 0) settle(agent, status, at);
-    }
+    followTask(agent, item, at);
   }
 
   /** An agent or a workflow known only by its task. */
@@ -330,9 +376,7 @@ export class SubagentReducer {
     this.recordCall(agent, item.id);
     agent.subagentType = item.taskType;
     recordUsage(agent, item.id, item.usage?.durationMs, item.usage?.totalTokens);
-    const status = STATUS[item.taskStatus];
-    if (status === "running") run(agent);
-    else settle(agent, status, at);
+    followTask(agent, item, at);
     if (!agent.handedBack.has(item.id)) setOutput(agent, item.summary);
 
     for (const worker of item.workflow?.agents ?? []) {

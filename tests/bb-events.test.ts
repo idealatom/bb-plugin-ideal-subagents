@@ -898,6 +898,86 @@ describe("bb-events adapter", () => {
     expect(reducer.detail("agent-1")!.steps[0]!.status).toBe("completed");
   });
 
+  it("ends the agents an interrupted turn stopped, and none that run in the background", () => {
+    const delegation = (seq: number, id: string, childRef: string, parent = {}) =>
+      ev(seq, "item/started", {
+        item: { type: "delegation", id, childRef, label: childRef, status: "pending" },
+      }, parent);
+    const task = (seq: number, id: string, taskType: string, extra: object, parent = {}) =>
+      ev(seq, "item/started", {
+        item: { type: "backgroundTask", id, taskType, description: id, status: "pending", taskStatus: "running", ...extra },
+      }, parent);
+    const reducer = new SubagentReducer();
+    const statuses = (...ids: string[]) =>
+      ids.map((id) => reducer.detail(id)!.summary.status);
+    const events = [
+      delegation(1, "call-plain", "plain"),
+      delegation(2, "call-under", "under-plain", { parentToolCallId: "call-plain" }),
+      ev(3, "item/started", {
+        item: { type: "commandExecution", id: "cmd", command: "npm test", status: "pending" },
+      }, { parentToolCallId: "call-plain" }),
+      delegation(4, "call-back", "back"),
+      task(5, "task-back", "local_agent", {}, { parentToolCallId: "call-back" }),
+      delegation(6, "call-below", "under-back", { parentToolCallId: "call-back" }),
+      task(7, "flow", "local_workflow", {
+        workflow: { agents: [{ index: 0, label: "Worker", state: "running" }] },
+      }),
+    ];
+    for (const event of events) reducer.apply(event);
+    const stopped = ["plain", "under-plain"];
+    const background = ["back", "under-back", "flow", "flow:agent:0"];
+
+    reducer.apply(ev(8, "turn/completed", { status: "completed" }));
+    expect(statuses(...stopped, ...background)).toEqual(Array(6).fill("running"));
+
+    const end = ev(9, "turn/completed", { status: "interrupted" });
+    reducer.apply(end);
+    expect(statuses(...stopped)).toEqual(["failed", "failed"]);
+    expect(statuses(...background)).toEqual(Array(4).fill("running"));
+    expect(reducer.detail("plain")).toMatchObject({
+      summary: { finishedAt: new Date(end.createdAt).toISOString() },
+      steps: [{ status: "failed", toolCalls: [{ status: "failed" }] }],
+    });
+
+    reducer.apply(delegation(10, "call-again", "plain"));
+    expect(statuses("plain")).toEqual(["running"]);
+  });
+
+  it("follows an agent whose items end under a call that bb never shows", () => {
+    const reducer = new SubagentReducer();
+    const command = (seq: number, id: string, call: string, status: string) =>
+      ev(seq, status === "pending" ? "item/started" : "item/completed", {
+        item: { type: "commandExecution", id, command: id, status },
+      }, { parentToolCallId: call });
+    const delegation = (seq: number, status: string) =>
+      ev(seq, status === "pending" ? "item/started" : "item/completed", {
+        item: { type: "delegation", id: "call-1", childRef: "codex-1", label: "Review", status },
+      });
+    for (const event of [
+      delegation(1, "pending"),
+      command(2, "first", "call-1", "pending"),
+      command(3, "never-ends", "call-1", "pending"),
+      command(4, "elsewhere", "call-unknown", "completed"),
+      // Another message reached the agent, and only its items tell.
+      command(5, "first", "call-2", "failed"),
+      ev(6, "item/completed", {
+        item: { type: "agentMessage", id: "msg", text: "All reviewed." },
+      }, { parentToolCallId: "call-2" }),
+      delegation(7, "completed"),
+    ]) {
+      reducer.apply(event);
+    }
+    expect(reducer.detail("codex-1")).toMatchObject({
+      summary: { status: "completed", stepCount: 3, toolCallCount: 2 },
+      finalOutput: "All reviewed.",
+      steps: [
+        { turnIndex: 1, status: "failed", toolCalls: [{ id: "first", status: "failed" }] },
+        { turnIndex: 1, status: "completed", toolCalls: [{ id: "never-ends", status: "completed" }] },
+        { turnIndex: 2, text: "All reviewed." },
+      ],
+    });
+  });
+
   it("keeps the latest steps of a long run and counts them all", () => {
     const reducer = new SubagentReducer();
     for (const event of launch) reducer.apply(event);

@@ -26,6 +26,7 @@ const RELEVANT_EVENT_TYPES = [
   "item/agentMessage/delta",
   "item/reasoning/summaryTextDelta",
   "item/reasoning/textDelta",
+  "turn/completed",
 ] as const;
 
 /** Providers that keep their subagents in files of their own. */

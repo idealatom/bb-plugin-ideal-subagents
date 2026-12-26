@@ -28,7 +28,7 @@ bb plugin rpc call ideal-subagents getSubagentDetail --input-file <(printf '{"th
 
 ## Supported Providers & Boundaries
 
-- **Native BB events (`claude-code`, `codex`, `cursor`, `grok`, `pi`, future providers):** Reads `delegation`, agent/workflow `backgroundTask`, and `parentToolCallId` events through `bb.sdk.threads.events.list`. Excludes `local_bash` shell commands and groups multi-turn persistent `childRef` delegations, and runs resumed under the same `familyId`, into one logical card. A background agent stays `running` until its own `backgroundTask` ends; the launching tool call completes at once and says nothing about the outcome.
+- **Native BB events (`claude-code`, `codex`, `cursor`, `grok`, `pi`, future providers):** Reads `delegation`, agent/workflow `backgroundTask`, and `parentToolCallId` events through `bb.sdk.threads.events.list`. Excludes `local_bash` shell commands and groups multi-turn persistent `childRef` delegations, and runs resumed under the same `familyId`, into one logical card. A background agent stays `running` until its own `backgroundTask` ends; the launching tool call completes at once and says nothing about the outcome. An interrupted turn (`turn/completed`) ends every other running agent as failed.
 - **Antigravity (`acp-antigravity` & `agy`):** Reads `~/.gemini/antigravity-cli/brain/<providerThreadId>/.system_generated/` on the thread's host (`invoke_subagent` transcripts + `run_workflow` task logs and worker transcripts). Ignores async `run_command` logs.
 - **OpenCode (`acp-opencode`):** Reads `~/.local/share/opencode/opencode.db` read-only via Node's built-in `node:sqlite`.
 - **Kimi Code (`acp-kimi-code`):** Probes `KIMI_CODE_HOME`, `~/.kimi-code`, and `~/.kimi` session subagent logs.
