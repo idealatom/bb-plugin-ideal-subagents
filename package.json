@@ -1,11 +1,11 @@
 {
-  "name": "bb-plugin-subagents-inspector",
-  "version": "0.2.4",
+  "name": "bb-plugin-ideal-subagents",
+  "version": "0.1.0",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aggracer55/bb-plugin-subagents-inspector.git"
+    "url": "https://github.com/idealatom/bb-plugin-ideal-subagents.git"
   },
   "keywords": [
     "bb-plugin",
@@ -18,8 +18,8 @@
     "codex"
   ],
   "engines": {
-    "bb": ">=0.50",
-    "bbPluginSdk": ">=0.6.157"
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
   },
   "scripts": {
     "test": "vitest run",
@@ -27,8 +27,8 @@
     "build": "bb plugin build"
   },
   "bb": {
-    "name": "Subagents Inspector",
-    "description": "Inspect live subagents, workflow workers, reasoning traces, and tool calls in BB's thread side panel.",
+    "name": "Ideal Subagents",
+    "description": "See what every subagent is doing: status, activity and result, styled like the thread itself. Click one in the thread to open it, and comment on its text.",
     "branding": {
       "icon": "Bot"
     },
@@ -39,24 +39,13 @@
       "skills"
     ]
   },
-  "bbMarketplace": {
-    "category": "thread-content",
-    "secondaryCategories": [
-      "agents-and-providers",
-      "tasks-and-workflows"
-    ],
-    "screenshots": [
-      "./screenshots/subagents-tab.png",
-      "./screenshots/info-section.png"
-    ]
-  },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.1",
     "@radix-ui/react-slot": "^1.5.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
+    "@get-bb/plugin-sdk": "^0.6.255",
     "@pierre/diffs": "~1.2.12",
     "@radix-ui/react-alert-dialog": "^1.2.1",
     "@radix-ui/react-context-menu": "^2.4.1",

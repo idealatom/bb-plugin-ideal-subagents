@@ -1,11 +1,11 @@
 ---
-name: subagents-inspector
-description: Explain, configure, or inspect the Subagents Inspector BB plugin, which shows spawned subagents, workflow workers, reasoning traces, and tool calls in BB's thread side panel.
+name: ideal-subagents
+description: Explain, configure, or inspect the Ideal Subagents BB plugin, which shows spawned subagents, workflow workers, reasoning traces, and tool calls in BB's thread side panel.
 ---
 
-# Subagents Inspector Plugin
+# Ideal Subagents Plugin
 
-The `subagents-inspector` plugin (`bb-plugin-subagents-inspector`) displays subagents and workflow runs spawned inside a BB thread in two native surfaces:
+The `ideal-subagents` plugin (`bb-plugin-ideal-subagents`) displays subagents and workflow runs spawned inside a BB thread in two native surfaces:
 
 1. **Thread Info tab -> Subagents section:** Compact list of top-level subagents and workflows with a status icon (running, done, failed, unknown; the same icon everywhere), step/worker counts, and duration. Hidden when the thread has 0 subagents.
 2. **Right side panel -> Subagents tab:** Full inspector showing subagent switcher pills, drill-down into workflow workers and depth 2-3 nested subagents, collapsible `Task prompt`, activity drawn like bb's own timeline (open while the agent works, folded to `Worked for …` once it finishes), and the Markdown final output.
@@ -13,16 +13,16 @@ The `subagents-inspector` plugin (`bb-plugin-subagents-inspector`) displays suba
 ## Settings
 
 ```sh
-bb plugin config subagents-inspector
-bb plugin config subagents-inspector set showInThreadContextCard true
-bb plugin config subagents-inspector set autoExpandThinking none # none | latest | all
+bb plugin config ideal-subagents
+bb plugin config ideal-subagents set showInThreadContextCard true
+bb plugin config ideal-subagents set autoExpandThinking none # none | latest | all
 ```
 
 ## RPC Inspection (CLI)
 
 ```sh
-bb plugin rpc call subagents-inspector listSubagents --input-file <(printf '{"threadId":"thr_..."}') --json
-bb plugin rpc call subagents-inspector getSubagentDetail --input-file <(printf '{"threadId":"thr_...","subagentId":"..."}') --json
+bb plugin rpc call ideal-subagents listSubagents --input-file <(printf '{"threadId":"thr_..."}') --json
+bb plugin rpc call ideal-subagents getSubagentDetail --input-file <(printf '{"threadId":"thr_...","subagentId":"..."}') --json
 ```
 
 ## Supported Providers & Boundaries
