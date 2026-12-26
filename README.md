@@ -40,7 +40,7 @@ Settings → Installed plugins → Ideal Subagents, or `bb plugin config ideal-s
 bb has no public API for these two, so an update of bb may break them without affecting the rest:
 
 - Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`VisibleThread.tsx`).
-- The icon and the arrow in the section heading are passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
+- The icon in the section heading is passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
 
 ## Install
 

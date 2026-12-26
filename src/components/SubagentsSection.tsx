@@ -21,17 +21,12 @@ import { StatusIcon } from "./StatusIcon.js";
 import { useNow, useSubagentsList } from "./useSubagents.js";
 
 // bb types the label as a string but draws it as plain content of the button
-// that folds the section, which is the only place for an icon and an arrow. The
-// card also names its section after the label, and gets the text alone.
+// that folds the section, which is the only place for an icon. The card also
+// names its section after the label, and gets the text alone.
 const HEADING: string = Object.create(
   <span className="inline-flex items-center gap-1.5 align-top">
     <BbIcon name="Bot" className="size-3.5 shrink-0" aria-hidden />
     Subagents
-    <BbIcon
-      name="ChevronRight"
-      className="size-3 shrink-0 transition-[rotate] duration-200 ease-out [[aria-expanded=true]_&]:rotate-90"
-      aria-hidden
-    />
   </span>,
   { toString: { value: () => "Subagents" } },
 );
