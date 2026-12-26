@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import hostEntry from "../host.js";
 
@@ -91,194 +91,116 @@ describe("host.ts entry", () => {
     }
   });
 
-  it("registers native watches on watchHostThread, emits changed signal, and cleans up on unwatch/dispose (Review Focus #4)", async () => {
-    const appData = makeBrainRoot();
-    process.env["AGY_APP_DATA_DIR"] = appData;
-    const parentId = "3c184c7f-cb43-4025-a9f7-a466b7febe12";
-    const parentLogs = join(appData, "brain", parentId, ".system_generated", "logs");
-    mkdirSync(parentLogs, { recursive: true });
-    writeFileSync(join(parentLogs, "transcript.jsonl"), "", "utf8");
-
-    const activeWatches: Array<{
-      rootPath: string;
-      disposed: boolean;
-      listener: (event: unknown) => Promise<void> | void;
-    }> = [];
-
-    const harness = experimental_createHostEntryHarness(hostEntry, {
-      experimental_watch: async (options, listener) => {
-        const entry = {
-          rootPath: options.rootPath,
-          disposed: false,
-          listener: listener as (event: unknown) => Promise<void> | void,
-        };
-        activeWatches.push(entry);
-        return {
-          dispose: async () => {
-            entry.disposed = true;
-          },
-        };
-      },
-    });
-
-    try {
-      const started = await harness.experimental_call("watchHostThread", {
-        threadId: "thr_watch_1",
-        providerKind: "agy",
-        providerThreadId: parentId,
-      });
-      expect(started.watching).toBe(true);
-      expect(activeWatches.length).toBeGreaterThan(0);
-
-      // Simulate native file change event
-      await activeWatches[0]!.listener({
-        kind: "changed",
-        changes: [{ path: "transcript.jsonl", type: "update" }],
-      });
-
-      const signals = harness.experimental_getSignals();
-      expect(
-        signals.some(
-          (s) => s.signal === "changed" && s.payload.threadId === "thr_watch_1",
-        ),
-      ).toBe(true);
-
-      const removed = await harness.experimental_call("unwatchHostThread", {
-        threadId: "thr_watch_1",
-      });
-      expect(removed.removed).toBe(true);
-      expect(activeWatches.every((w) => w.disposed)).toBe(true);
-    } finally {
-      await harness.experimental_dispose();
-    }
-  });
-
-  it("ignores watch-error events, reuses unchanged watches on renewal, and disposes subscriptions superseded mid-await (Critical #3)", async () => {
-    const appData = makeBrainRoot();
-    process.env["AGY_APP_DATA_DIR"] = appData;
-    const parentId = "3c184c7f-cb43-4025-a9f7-a466b7febe12";
-    const parentLogs = join(appData, "brain", parentId, ".system_generated", "logs");
-    mkdirSync(parentLogs, { recursive: true });
-    writeFileSync(join(parentLogs, "transcript.jsonl"), "", "utf8");
-
-    const activeWatches: Array<{
-      disposed: boolean;
-      listener: (event: unknown) => Promise<void> | void;
-    }> = [];
-    let releaseStalledWatch: () => void = () => {};
-    let stallNextWatch = false;
-    let watchCreateCount = 0;
-
-    const harness = experimental_createHostEntryHarness(hostEntry, {
-      experimental_watch: async (_options, listener) => {
-        watchCreateCount += 1;
-        const entry = {
-          disposed: false,
-          listener: listener as (event: unknown) => Promise<void> | void,
-        };
-        activeWatches.push(entry);
-        if (stallNextWatch) {
-          stallNextWatch = false;
-          await new Promise<void>((res) => {
-            releaseStalledWatch = res;
-          });
-        }
-        return {
-          dispose: async () => {
-            entry.disposed = true;
-          },
-        };
-      },
-    });
-
-    try {
-      await harness.experimental_call("watchHostThread", {
-        threadId: "thr_reuse",
-        providerKind: "agy",
-        providerThreadId: parentId,
-      });
-      const countAfterFirst = watchCreateCount;
-      // Renewing unchanged dirs must NOT recreate watchers
-      await harness.experimental_call("watchHostThread", {
-        threadId: "thr_reuse",
-        providerKind: "agy",
-        providerThreadId: parentId,
-      });
-      expect(watchCreateCount).toBe(countAfterFirst);
-
-      // watch-error must NOT emit changed signal
-      await activeWatches[0]!.listener({ kind: "watch-error", message: "transient" });
-      expect(harness.experimental_getSignals()).toHaveLength(0);
-
-      // Start a second thread watch whose experimental_watch stalls, then unwatch mid-flight
-      stallNextWatch = true;
-      const pendingWatch = harness.experimental_call("watchHostThread", {
-        threadId: "thr_race",
-        providerKind: "agy",
-        providerThreadId: parentId,
-      });
-      await new Promise((r) => setTimeout(r, 20));
-      await harness.experimental_call("unwatchHostThread", {
-        threadId: "thr_race",
-      });
-      releaseStalledWatch();
-      const res = await pendingWatch;
-      expect(res.watching).toBe(false);
-      expect(activeWatches[activeWatches.length - 1]!.disposed).toBe(true);
-    } finally {
-      await harness.experimental_dispose();
-    }
-  });
-
-  it("follows a watched thread's new subagents into their folders", async () => {
-    const appData = makeBrainRoot();
-    process.env["AGY_APP_DATA_DIR"] = appData;
-    const logsOf = (id: string) =>
-      join(appData, "brain", id, ".system_generated", "logs");
+  describe("watching a listed thread", () => {
     const parentId = "3c184c7f-cb43-4025-a9f7-a466b7febe12";
     const subId = "f7cb57f3-1a95-401c-bc84-0b612b08fc94";
-    mkdirSync(logsOf(parentId), { recursive: true });
-    writeFileSync(join(logsOf(parentId), "transcript.jsonl"), "", "utf8");
-
-    const watched = new Set<string>();
-    const harness = experimental_createHostEntryHarness(hostEntry, {
-      experimental_watch: async ({ rootPath }) => {
-        watched.add(rootPath);
-        return { dispose: async () => void watched.delete(rootPath) };
-      },
-    });
     const thread = {
-      threadId: "thr_follow",
+      threadId: "thr_watch",
       providerKind: "agy" as const,
       providerThreadId: parentId,
     };
-    try {
-      await harness.experimental_call("listHostSubagents", thread);
-      expect([...watched]).toEqual([]);
-      await harness.experimental_call("watchHostThread", thread);
-      expect(watched).toContain(logsOf(parentId));
-      expect(watched).not.toContain(logsOf(subId));
 
-      mkdirSync(logsOf(subId), { recursive: true });
-      writeFileSync(
-        join(logsOf(parentId), "transcript.jsonl"),
-        [
-          {
-            type: "PLANNER_RESPONSE",
-            tool_calls: [{ name: "invoke_subagent", args: { Role: "Reviewer" } }],
-          },
-          { type: "GENERIC", content: JSON.stringify({ conversationId: subId }) },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf8",
-      );
-      await harness.experimental_call("listHostSubagents", thread);
-      expect(watched).toContain(logsOf(parentId));
-      expect(watched).toContain(logsOf(subId));
-    } finally {
-      await harness.experimental_dispose();
+    /** A host whose watched folders are the keys of `watched`. */
+    function watchingHost() {
+      const appData = makeBrainRoot();
+      process.env["AGY_APP_DATA_DIR"] = appData;
+      const logsOf = (id: string) =>
+        join(appData, "brain", id, ".system_generated", "logs");
+      const watched = new Map<string, (event: unknown) => unknown>();
+      const opened: string[] = [];
+      const harness = experimental_createHostEntryHarness(hostEntry, {
+        experimental_watch: async ({ rootPath }, listener) => {
+          opened.push(rootPath);
+          watched.set(rootPath, listener as (event: unknown) => unknown);
+          return { dispose: async () => void watched.delete(rootPath) };
+        },
+      });
+      const write = (id: string, lines: object[] = []) => {
+        mkdirSync(logsOf(id), { recursive: true });
+        writeFileSync(
+          join(logsOf(id), "transcript.jsonl"),
+          lines.map((line) => JSON.stringify(line)).join("\n"),
+          "utf8",
+        );
+      };
+      const list = (signal?: AbortSignal) =>
+        harness.experimental_call("listHostSubagents", thread, { signal });
+      return { harness, logsOf, watched, opened, write, list };
     }
+
+    it("reports changed files, and nothing else a watcher says", async () => {
+      const { harness, logsOf, watched, write, list } = watchingHost();
+      write(parentId);
+      await list();
+      const report = watched.get(logsOf(parentId))!;
+      await report({ kind: "watch-error", message: "transient" });
+      expect(harness.experimental_getSignals()).toEqual([]);
+      await report({
+        kind: "changed",
+        changes: [{ path: "transcript.jsonl", type: "update" }],
+      });
+      expect(harness.experimental_getSignals()).toEqual([
+        { signal: "changed", payload: { threadId: "thr_watch" } },
+      ]);
+      await harness.experimental_dispose();
+      expect(watched.size).toBe(0);
+    });
+
+    it("follows files that appear only after the thread was first listed", async () => {
+      const { harness, logsOf, watched, opened, write, list } = watchingHost();
+      await list();
+      expect(watched).not.toContain(logsOf(parentId));
+      write(parentId);
+      await list();
+      expect([...watched.keys()]).toContain(logsOf(parentId));
+
+      write(subId);
+      write(parentId, [
+        {
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "Reviewer" } }],
+        },
+        { type: "GENERIC", content: JSON.stringify({ conversationId: subId }) },
+      ]);
+      await list();
+      await list();
+      expect([...watched.keys()]).toEqual(
+        expect.arrayContaining([logsOf(parentId), logsOf(subId)]),
+      );
+      // Folders it already watched are left alone.
+      expect(new Set(opened).size).toBe(opened.length);
+      await harness.experimental_dispose();
+    });
+
+    it("keeps watching when the listing itself is cancelled", async () => {
+      const { harness, logsOf, watched, write, list } = watchingHost();
+      write(parentId);
+      const cancelled = new AbortController();
+      const listing = list(cancelled.signal);
+      cancelled.abort();
+      await listing.catch(() => undefined);
+      await list();
+      expect([...watched.keys()]).toContain(logsOf(parentId));
+      await harness.experimental_dispose();
+    });
+
+    it("stops once nobody has listed the thread for a while", async () => {
+      vi.useFakeTimers();
+      try {
+        const { harness, watched, write, list } = watchingHost();
+        write(parentId);
+        await list();
+        await vi.advanceTimersByTimeAsync(60_000);
+        await list();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(watched.size).toBeGreaterThan(0);
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(watched.size).toBe(0);
+        await harness.experimental_dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("dispatches zcode list/detail and filters cross-thread noise when watching parent agents dir", async () => {
@@ -303,13 +225,12 @@ describe("host.ts entry", () => {
     });
 
     try {
-      // Before thread dir exists, watchHostThread watches agentsRoot and ignores other threads
-      const started = await harness.experimental_call("watchHostThread", {
+      // Before the thread's folder exists, the one all threads share is watched.
+      await harness.experimental_call("listHostSubagents", {
         threadId: "thr_z_watch",
         providerKind: "zcode",
         providerThreadId: "bb-native-z-target",
       });
-      expect(started.watching).toBe(true);
       expect(activeWatches[0]!.rootPath).toBe(agentsRoot);
 
       // Change in another thread must NOT emit a signal

@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
-import { serverRpcContract, type ServerRpcContract } from "../../contract.js";
+import { useEffect, useState } from "react";
+import { experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
+import { serverRpcContract } from "../../contract.js";
 import type {
   SubagentDetailResult,
   SubagentsListResult,
 } from "../types.js";
 
-const WATCH_RENEW_INTERVAL_MS = 60_000;
+/** The host watches a thread's files for 90 seconds after a read (host.ts). */
+const LIST_READ_INTERVAL_MS = 60_000;
 
 /**
  * Both reads go through bb's shared query cache: every surface shows the last
@@ -30,11 +31,17 @@ export function useSubagentsList(
     input: { threadId },
     enabled: enabled && threadId !== "",
   });
+  const { refetch } = query;
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setInterval(() => void refetch(), LIST_READ_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [enabled, refetch]);
   return {
     data: query.data ?? null,
     isLoading: query.isLoading,
     error: query.error?.message ?? null,
-    refetch: () => void query.refetch(),
+    refetch: () => void refetch(),
   };
 }
 
@@ -55,38 +62,6 @@ export function useSubagentDetail(
     error: query.error?.message ?? null,
     refetch: () => void query.refetch(),
   };
-}
-
-let viewerSeq = 0;
-
-/** Asks for prompt updates of the thread's subagents while it is on screen. */
-export function useThreadWatchLease(threadId: string): void {
-  const rpc = useRpc<ServerRpcContract>();
-  const viewerIdRef = useRef<string | null>(null);
-  if (viewerIdRef.current === null) {
-    viewerSeq += 1;
-    viewerIdRef.current = `viewer-${Date.now()}-${viewerSeq}`;
-  }
-
-  useEffect(() => {
-    const viewerId = viewerIdRef.current!;
-    let cancelled = false;
-    const renew = () => {
-      if (cancelled) return;
-      void rpc
-        .call("setThreadWatch", { threadId, active: true, viewerId })
-        .catch(() => undefined);
-    };
-    renew();
-    const timer = setInterval(renew, WATCH_RENEW_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-      void rpc
-        .call("setThreadWatch", { threadId, active: false, viewerId })
-        .catch(() => undefined);
-    };
-  }, [rpc, threadId]);
 }
 
 /** The time, kept current every `intervalMs`, or left as it is without one. */

@@ -207,17 +207,36 @@ describe("host-opencode adapter", () => {
       1796000003000,
       JSON.stringify({ type: "text", text: "Legacy result" }),
     );
+    for (const [id, data] of [
+      ["p2", JSON.stringify({ type: "tool", name: "read" })],
+      ["p3", '{"type":"tool","na'],
+    ]) {
+      db.prepare(`INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)`).run(
+        id!,
+        id === "p2" ? "m1" : "m2",
+        "ses_legacy_child",
+        1796000002500,
+        1796000003000,
+        data!,
+      );
+    }
     db.close();
 
     const list = await listOpenCodeSubagents("ses_legacy_parent", { dbPath });
     expect(list.summaries).toHaveLength(1);
-    expect(list.summaries[0]!.title).toBe("Legacy Explore");
+    // A part that was not written whole is left out of the counts too.
+    expect(list.summaries[0]).toMatchObject({
+      title: "Legacy Explore",
+      stepCount: 1,
+      toolCallCount: 1,
+    });
     const { detail } = await getOpenCodeSubagentDetail(
       "ses_legacy_parent",
       "ses_legacy_child",
       { dbPath },
     );
     expect(detail?.finalOutput).toBe("Legacy result");
+    expect(detail?.summary).toMatchObject({ stepCount: 1, toolCallCount: 1 });
   });
 
   it("degrades gracefully when opencode.db is missing (Review Focus #3)", async () => {

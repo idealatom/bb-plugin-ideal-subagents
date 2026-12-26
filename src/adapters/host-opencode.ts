@@ -158,7 +158,7 @@ function countParts(
   const type = partCols.has("type") ? "type" : "json_extract(data, '$.type')";
   const row = db
     .prepare(
-      `SELECT ${steps} AS steps, COUNT(CASE WHEN ${type} = 'tool' THEN 1 END) AS tools FROM ${partTable} WHERE session_id = ?`,
+      `SELECT ${steps} AS steps, COUNT(CASE WHEN ${type} = 'tool' THEN 1 END) AS tools FROM ${partTable} WHERE session_id = ? AND json_valid(data)`,
     )
     .get(sessionId);
   return {

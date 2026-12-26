@@ -15,8 +15,6 @@ import {
 
 const EVENT_PAGE_LIMIT = 100;
 const MAX_CACHED_THREADS = 64;
-/** Longer than the pause between a viewer's renewals (useSubagents.ts). */
-const VIEWER_LEASE_MS = 95_000;
 
 const RELEVANT_EVENT_TYPES = [
   "thread/identity",
@@ -61,23 +59,14 @@ interface HostSource {
   providerThreadId: string;
 }
 
-interface ThreadWatch {
-  /** Panels showing the thread; one that stops renewing its lease drops out. */
-  viewers: Map<string, ReturnType<typeof setTimeout>>;
-  /** What the host watches, once it was asked to. */
-  target: { hostId: string; source: HostSource } | null;
-}
-
 /** A host that read the files knows more about an agent than bb's events. */
 function mergeSummaries(
   bbSummaries: readonly SubagentSummary[],
   hostSummaries: readonly SubagentSummary[],
 ): { items: SubagentSummary[]; truncated: boolean } {
-  const byId = new Map(bbSummaries.map((item) => [item.id, item]));
-  for (const item of hostSummaries) {
-    const callIds = byId.get(item.id)?.callIds;
-    byId.set(item.id, callIds ? { ...item, callIds } : item);
-  }
+  const byId = new Map(
+    [...bbSummaries, ...hostSummaries].map((item) => [item.id, item]),
+  );
   return capList(sortSubagents([...byId.values()]), LIMITS.maxTopLevel);
 }
 
@@ -107,7 +96,6 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const eventsByThread = new Map<string, ThreadEvents>();
-  const watches = new Map<string, ThreadWatch>();
 
   /** The thread's cached events; the least recently used threads drop out. */
   function cachedEvents(threadId: string): ThreadEvents {
@@ -161,9 +149,9 @@ export default async function plugin(bb: BbPluginApi) {
   /** The thread's events as of this call, read once for all who ask at a time. */
   async function loadThreadEvents(threadId: string): Promise<ThreadEvents> {
     const events = cachedEvents(threadId);
-    // The thread may advance while it is read; that takes another read, which
-    // everyone who waited for this one has to wait for too.
-    while (events.stale || events.reading) {
+    // A read under way may have begun before the thread last advanced, the one
+    // after it did not. What comes later still is for the next call.
+    for (let read = 0; read < 2 && (events.stale || events.reading); read++) {
       events.reading ??= readNewEvents(threadId, events).finally(() => {
         events.reading = null;
       });
@@ -196,10 +184,6 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function findHost({ environmentId }: HostSource): Promise<string> {
-    return (await bb.sdk.environments.get({ environmentId })).hostId;
-  }
-
   /** Asks the host that has the files; without it bb's events have to do. */
   async function askHost<T extends { warning: string | null }>(
     source: HostSource | null,
@@ -207,46 +191,14 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<{ answer: T | null; hostWarning: string | null }> {
     if (!source) return { answer: null, hostWarning: null };
     try {
-      const answer = await ask(source, await findHost(source));
+      const { environmentId } = source;
+      const { hostId } = await bb.sdk.environments.get({ environmentId });
+      const answer = await ask(source, hostId);
       return { answer, hostWarning: answer.warning };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return { answer: null, hostWarning: `Host data unavailable: ${reason}` };
     }
-  }
-
-  /** Watching only makes updates prompt, so a host that is away is no error. */
-  async function startHostWatch(
-    threadId: string,
-    { hostId, source }: NonNullable<ThreadWatch["target"]>,
-  ): Promise<void> {
-    const { providerKind, providerThreadId } = source;
-    await hostClient
-      .call(
-        "watchHostThread",
-        { threadId, providerKind, providerThreadId },
-        { hostId },
-      )
-      .catch(() => undefined);
-  }
-
-  async function dropWatch(threadId: string): Promise<void> {
-    const watch = watches.get(threadId);
-    if (!watch) return;
-    watches.delete(threadId);
-    for (const lease of watch.viewers.values()) clearTimeout(lease);
-    if (!watch.target) return;
-    await hostClient
-      .call("unwatchHostThread", { threadId }, { hostId: watch.target.hostId })
-      .catch(() => undefined);
-  }
-
-  async function releaseViewer(threadId: string, viewerId: string): Promise<void> {
-    const watch = watches.get(threadId);
-    if (!watch) return;
-    clearTimeout(watch.viewers.get(viewerId));
-    watch.viewers.delete(viewerId);
-    if (watch.viewers.size === 0) await dropWatch(threadId);
   }
 
   bb.rpc.register(serverRpcContract, {
@@ -276,49 +228,28 @@ export default async function plugin(bb: BbPluginApi) {
 
     getSubagentDetail: async ({ threadId, subagentId }, ctx) => {
       const { parentThreadActive, source, reducer } = await readThread(threadId);
+      const id = reducer.agentIdOf(subagentId);
       const { answer, hostWarning } = await askHost(
         source,
         ({ providerKind, providerThreadId }, hostId) =>
           hostClient.call(
             "getHostSubagentDetail",
-            { providerKind, providerThreadId, subagentId, parentThreadActive },
+            {
+              providerKind,
+              providerThreadId,
+              subagentId: id,
+              parentThreadActive,
+            },
             { hostId, signal: ctx.experimental_signal },
           ),
       );
       return {
         threadId,
-        detail: answer?.detail ?? reducer.detail(subagentId),
+        detail: answer?.detail ?? reducer.detail(id),
         hostWarning,
       };
     },
 
-    setThreadWatch: async ({ threadId, active, viewerId }) => {
-      if (!active) {
-        await releaseViewer(threadId, viewerId);
-        return { ok: true };
-      }
-      const watch: ThreadWatch = watches.get(threadId) ?? {
-        viewers: new Map(),
-        target: null,
-      };
-      watches.set(threadId, watch);
-      clearTimeout(watch.viewers.get(viewerId));
-      const lease = setTimeout(
-        () => void releaseViewer(threadId, viewerId),
-        VIEWER_LEASE_MS,
-      );
-      lease.unref();
-      watch.viewers.set(viewerId, lease);
-
-      const { source } = await readThread(threadId);
-      if (!source) return { ok: true };
-      const target = { source, hostId: await findHost(source) };
-      // The last viewer may have left while the thread was read.
-      if (watches.get(threadId) !== watch) return { ok: true };
-      watch.target = target;
-      await startHostWatch(threadId, target);
-      return { ok: true };
-    },
   });
 
   const notifyThreadChanged = (threadId: string) => {
@@ -336,23 +267,9 @@ export default async function plugin(bb: BbPluginApi) {
     ({ payload }) => notifyThreadChanged(payload.threadId),
   );
 
-  // A worker that restarts has forgotten its watches.
-  const unsubscribeWorkerExit = hostClient.experimental_onWorkerExit(
-    ({ hostId }) => {
-      for (const [threadId, { target }] of watches) {
-        if (target?.hostId === hostId) void startHostWatch(threadId, target);
-      }
-    },
-  );
-
   bb.events.on("thread.deleted", ({ thread }) => {
     eventsByThread.delete(thread.id);
-    void dropWatch(thread.id);
   });
 
-  bb.onDispose(async () => {
-    unsubscribeSignal();
-    unsubscribeWorkerExit();
-    await Promise.all([...watches.keys()].map(dropWatch));
-  });
+  bb.onDispose(unsubscribeSignal);
 }

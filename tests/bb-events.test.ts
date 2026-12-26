@@ -128,7 +128,7 @@ describe("bb-events adapter", () => {
     expect(summary.subagentType).toBe("web-fetch");
     expect(summary.status).toBe("completed");
     expect(summary.durationMs).toBe(23715);
-    expect(summary.tokens?.input).toBe(50961);
+    expect(summary.tokens?.total).toBe(50961);
     expect(summary.toolCallCount).toBe(1);
 
     const detail = res.details.get(summary.id);
@@ -428,7 +428,7 @@ describe("bb-events adapter", () => {
     const wf = res.summaries.find((s) => s.id === "wf-sdk-1")!;
     expect(wf.status).toBe("failed");
     expect(wf.durationMs).toBe(8000);
-    expect(wf.tokens?.input).toBe(1500);
+    expect(wf.tokens?.total).toBe(1500);
     expect(wf.childCount).toBe(2);
     expect(wf.runningChildCount).toBe(1);
 
@@ -437,7 +437,7 @@ describe("bb-events adapter", () => {
     const batch0 = res.details.get("wf-sdk-1:agent:0")!;
     expect(batch0.summary.status).toBe("completed");
     expect(batch0.summary.toolCallCount).toBe(3);
-    expect(batch0.summary.tokens?.input).toBe(600);
+    expect(batch0.summary.tokens?.total).toBe(600);
     expect(batch0.finalOutput).toBe("Batch 0 OK");
 
     const wsSummary = res.summaries.find((s) => s.id === "ref-ws")!;
@@ -906,5 +906,41 @@ describe("bb-events adapter", () => {
     expect(summary).toMatchObject({ stepCount: 250, toolCallCount: 250 });
     expect([steps.length, steps[0]!.index, steps.at(-1)!.index]).toEqual([200, 51, 250]);
     expect(truncated).toBe(true);
+  });
+
+  it("counts a command once though many others began before it ended", () => {
+    const reducer = new SubagentReducer();
+    for (const event of launch) reducer.apply(event);
+    reducer.apply(command(5, "long"));
+    for (let n = 1; n <= 250; n++) reducer.apply(command(n + 10, `cmd-${n}`, "ok"));
+    reducer.apply(command(300, "long", "done"));
+    const { steps, summary } = reducer.detail("agent-1")!;
+    expect(summary).toMatchObject({ stepCount: 251, toolCallCount: 251 });
+    expect(steps).toHaveLength(200);
+    expect(steps[0]).toMatchObject({
+      index: 1,
+      toolCalls: [{ id: "long", status: "completed", durationMs: 295_000 }],
+    });
+  });
+
+  it("finds an agent by any call that launched or resumed it, however deep", () => {
+    const reducer = new SubagentReducer();
+    for (const event of launch) reducer.apply(event);
+    reducer.apply(childItem(5, "item/started", "send-1", agentTask("task-2", "running")));
+    reducer.apply(
+      childItem(6, "item/started", "del-1", {
+        type: "delegation",
+        id: "del-nested",
+        childRef: "agent-nested",
+        label: "Nested",
+        status: "pending",
+      }),
+    );
+    expect(
+      ["del-1", "send-1", "agent-1", "del-nested", "unknown"].map((id) =>
+        reducer.agentIdOf(id),
+      ),
+    ).toEqual(["agent-1", "agent-1", "agent-1", "agent-nested", "unknown"]);
+    expect(reducer.detail(reducer.agentIdOf("del-nested"))!.summary.parentId).toBe("agent-1");
   });
 });

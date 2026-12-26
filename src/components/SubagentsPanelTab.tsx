@@ -57,7 +57,7 @@ function SwitcherPill({
           {item.childCount}
         </span>
       )}
-      <span className="text-[10px] text-muted-foreground">
+      <span className="text-[10px] text-muted-foreground empty:hidden">
         <Duration of={item} />
       </span>
     </button>
@@ -80,12 +80,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
   const list = useSubagentsList(threadId);
   const subagents = list.data?.subagents ?? [];
   const [chosen = subagents[0], ...nested] = trail;
-  // A click in the thread names the launching call rather than the agent.
-  const selected = subagents.find(
-    ({ id, callIds }) =>
-      id === chosen?.id || callIds?.includes(chosen?.id ?? ""),
-  );
-  const shown = nested.at(-1) ?? selected ?? chosen;
+  const shown = nested.at(-1) ?? chosen;
   const parent = trail.at(-2);
   const { data, isLoading, error, refetch } = useSubagentDetail(
     threadId,
@@ -130,6 +125,8 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
   }
 
   const detail = data?.detail;
+  // A click in the thread names the launching call, its detail the agent.
+  const selectedId = nested.length === 0 ? detail?.summary.id : undefined;
   const warning = data?.hostWarning ?? list.data?.hostWarning;
 
   return (
@@ -139,7 +136,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
           <SwitcherPill
             key={item.id}
             item={item}
-            selected={item === selected}
+            selected={item.id === chosen?.id || item.id === selectedId}
             onSelect={() => setTrail([item])}
           />
         ))}

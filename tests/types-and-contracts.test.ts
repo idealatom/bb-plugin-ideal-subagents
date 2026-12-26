@@ -135,14 +135,11 @@ describe("src/types.ts helpers & bounds", () => {
     expect(Object.keys(hostContract).sort()).toEqual([
       "getHostSubagentDetail",
       "listHostSubagents",
-      "unwatchHostThread",
-      "watchHostThread",
     ]);
     expect(Object.keys(hostSignals)).toEqual(["changed"]);
     expect(Object.keys(serverRpcContract).sort()).toEqual([
       "getSubagentDetail",
       "listSubagents",
-      "setThreadWatch",
     ]);
   });
 });

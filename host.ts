@@ -1,8 +1,8 @@
-import { statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
   experimental_defineHostEntry,
   type ExperimentalHostRpcContext,
+  type ExperimentalHostWatchEvent,
   type ExperimentalHostWatchSubscription,
 } from "@get-bb/plugin-sdk/host";
 import {
@@ -26,9 +26,10 @@ import {
   getZcodeSubagentDetail,
   listZcodeSubagents,
 } from "./src/adapters/host-zcode.js";
-import type {
-  HostDetailResult,
-  HostListResult,
+import {
+  statOf,
+  type HostDetailResult,
+  type HostListResult,
 } from "./src/adapters/shared.js";
 import type { SubagentDetail } from "./src/types.js";
 
@@ -78,107 +79,94 @@ const ADAPTERS: Record<HostProviderKind, HostAdapter> = {
 };
 
 const MAX_WATCHED_DIRS = 32;
-/** The server renews a watch while someone looks at the thread. */
+
+/**
+ * How long a thread's folders stay watched after its list was read. One on
+ * screen is read again before that (useSubagents.ts).
+ */
 const WATCH_TTL_MS = 90_000;
 
+/** Null once the folder could not be watched. */
+type Subscription = Promise<ExperimentalHostWatchSubscription | null>;
+
 interface ThreadWatch {
-  dirs: string[];
-  subscriptions: ExperimentalHostWatchSubscription[];
+  folders: Map<string, Subscription>;
   expiry: ReturnType<typeof setTimeout>;
 }
 
 const watches = new Map<string, ThreadWatch>();
-/** Latest request per thread; one still setting up gives way to a newer one. */
-const requests = new Map<string, number>();
 
-function nextRequest(threadId: string): number {
-  const request = (requests.get(threadId) ?? 0) + 1;
-  requests.set(threadId, request);
-  return request;
+async function unsubscribe(subscription: Subscription): Promise<void> {
+  await (await subscription)?.dispose().catch(() => undefined);
 }
 
-async function unsubscribe(
-  subscriptions: readonly ExperimentalHostWatchSubscription[],
-): Promise<void> {
-  await Promise.allSettled(subscriptions.map((item) => item.dispose()));
-}
-
-async function stopWatch(threadId: string): Promise<boolean> {
+async function stopWatch(threadId: string): Promise<void> {
   const watch = watches.get(threadId);
-  if (!watch) return false;
+  if (!watch) return;
   watches.delete(threadId);
   clearTimeout(watch.expiry);
-  await unsubscribe(watch.subscriptions);
-  return true;
+  await Promise.all([...watch.folders.values()].map(unsubscribe));
 }
 
 /** Folders to watch for these paths: a file's own, or where it will appear. */
-function foldersOf(paths: readonly string[]): string[] {
-  const isFolder = (path: string) =>
-    statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
-  const folders = paths
-    .map((path) => (isFolder(path) ? path : dirname(path)))
-    .filter(isFolder);
-  return [...new Set(folders)].sort().slice(0, MAX_WATCHED_DIRS);
+function foldersOf(paths: readonly string[]): Set<string> {
+  const isFolder = (path: string) => statOf(path)?.isDirectory() ?? false;
+  const folders = new Set<string>();
+  for (const path of paths) {
+    const folder = isFolder(path) ? path : dirname(path);
+    if (folders.size < MAX_WATCHED_DIRS && isFolder(folder)) folders.add(folder);
+  }
+  return folders;
 }
 
 type HostContext = ExperimentalHostRpcContext<typeof hostSignals>;
 
-/** Points the thread's watch at the folders its subagents write to now. */
-async function watchFolders(
+/** Watches the folders the thread's subagents write to now, and no others. */
+function watchFolders(
   context: HostContext,
   threadId: string,
-  request: number,
   concerns: (path: string) => boolean,
   watchPaths: readonly string[],
-): Promise<boolean> {
-  const dirs = foldersOf(watchPaths);
-  const current = watches.get(threadId);
-  if (current?.dirs.join("\0") === dirs.join("\0")) {
-    current.expiry.refresh();
-    return true;
-  }
-  const superseded = () =>
-    context.signal.aborted ||
-    context.lifecycle.signal.aborted ||
-    requests.get(threadId) !== request;
-  if (superseded()) return false;
-  await stopWatch(threadId);
+): void {
+  const onEvent = async (rootPath: string, event: ExperimentalHostWatchEvent) => {
+    const relevant =
+      event.kind === "rescan-required" ||
+      (event.kind === "changed" &&
+        event.changes.some(({ path }) => concerns(resolve(rootPath, path))));
+    if (!relevant) return;
+    // Fails only while the worker shuts down.
+    await context
+      .experimental_emitSignal("changed", { threadId })
+      .catch(() => undefined);
+  };
 
-  const subscriptions: ExperimentalHostWatchSubscription[] = [];
-  for (const rootPath of dirs) {
-    if (superseded()) break;
-    try {
-      const subscription = await context.experimental_watch(
+  let watch = watches.get(threadId);
+  if (!watch) {
+    const expiry = setTimeout(() => void stopWatch(threadId), WATCH_TTL_MS);
+    expiry.unref();
+    watch = { folders: new Map(), expiry };
+    watches.set(threadId, watch);
+  }
+  watch.expiry.refresh();
+
+  const { folders } = watch;
+  const wanted = foldersOf(watchPaths);
+  for (const [rootPath, subscription] of folders) {
+    if (wanted.has(rootPath)) continue;
+    folders.delete(rootPath);
+    void unsubscribe(subscription);
+  }
+  for (const rootPath of wanted) {
+    if (folders.has(rootPath)) continue;
+    const subscription = context
+      .experimental_watch(
         { rootPath, debounceMs: 300, maxWaitMs: 1500 },
-        async (event) => {
-          const relevant =
-            event.kind === "rescan-required" ||
-            (event.kind === "changed" &&
-              event.changes.some(({ path }) =>
-                concerns(resolve(rootPath, path)),
-              ));
-          if (!relevant) return;
-          // Fails only while the worker shuts down.
-          await context
-            .experimental_emitSignal("changed", { threadId })
-            .catch(() => undefined);
-        },
-      );
-      subscriptions.push(subscription);
-    } catch {
+        (event) => onEvent(rootPath, event),
+      )
       // The folder went away; the others still report.
-    }
+      .catch(() => null);
+    folders.set(rootPath, subscription);
   }
-  if (superseded() || subscriptions.length === 0) {
-    await unsubscribe(subscriptions);
-    return false;
-  }
-
-  const expiry = setTimeout(() => void stopWatch(threadId), WATCH_TTL_MS);
-  expiry.unref();
-  watches.set(threadId, { dirs, subscriptions, expiry });
-  return true;
 }
 
 export default experimental_defineHostEntry({
@@ -193,16 +181,12 @@ export default experimental_defineHostEntry({
       const { watchPaths, ...result } = await list(providerThreadId, {
         parentThreadActive,
       });
-      // A new subagent writes to a folder that is not watched yet.
-      if (watches.has(threadId)) {
-        await watchFolders(
-          context,
-          threadId,
-          nextRequest(threadId),
-          (path) => concerns?.(path, providerThreadId) ?? true,
-          watchPaths,
-        );
-      }
+      watchFolders(
+        context,
+        threadId,
+        (path) => concerns?.(path, providerThreadId) ?? true,
+        watchPaths,
+      );
       return result;
     },
 
@@ -215,32 +199,8 @@ export default experimental_defineHostEntry({
       ADAPTERS[providerKind].detail(providerThreadId, subagentId, {
         parentThreadActive,
       }),
-
-    watchHostThread: async (
-      { threadId, providerKind, providerThreadId },
-      context,
-    ) => {
-      const { list, concerns } = ADAPTERS[providerKind];
-      const request = nextRequest(threadId);
-      const { watchPaths } = await list(providerThreadId, {});
-      return {
-        watching: await watchFolders(
-          context,
-          threadId,
-          request,
-          (path) => concerns?.(path, providerThreadId) ?? true,
-          watchPaths,
-        ),
-      };
-    },
-
-    unwatchHostThread: async ({ threadId }) => {
-      nextRequest(threadId);
-      return { removed: await stopWatch(threadId) };
-    },
   },
   dispose: async () => {
-    requests.clear();
     await Promise.all([...watches.keys()].map(stopWatch));
   },
 });

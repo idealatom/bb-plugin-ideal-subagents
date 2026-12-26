@@ -292,14 +292,8 @@ describe("app.tsx frontend slots", () => {
       { threadId: "thr_1", projectId: "proj_1", environment: null },
       {
         experimental_panel: { openTab },
-        rpc: { setThreadWatch: () => ({ ok: true }) },
       },
     );
-    // Whatever lists the agents, the thread's files are watched while it shows.
-    expect(slot.inspection.rpcCalls).toMatchObject([
-      { method: "setThreadWatch", input: { threadId: "thr_1", active: true } },
-    ]);
-
     fireEvent.click(rows.getByText("thr_1:delegation:call-1"));
     expect(openTab).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -316,19 +310,24 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
-  it("selects the agent that a call id from the thread launched", async () => {
+  it("marks the agent that a call id from the thread launched", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
-    const list = sampleListResult();
-    list.subagents[1]!.callIds = ["call-1"];
+    const reviewer = sampleListResult().subagents[1]!;
     const tabSlot = app.tabs.find((t) => t.id === "subagents")!;
     const tab = renderSlot(
       { component: tabSlot.component as React.ComponentType<{ threadId: string }> },
       { threadId: "thr_1" },
       {
         rpc: {
-          listSubagents: () => list,
-          getSubagentDetail: () => sampleWorkerDetail(),
-          setThreadWatch: () => ({ ok: true }),
+          listSubagents: () => sampleListResult(),
+          // The server knows the agent by any of its calls.
+          getSubagentDetail: (input: unknown) =>
+            (input as { subagentId: string }).subagentId === "call-1"
+              ? {
+                  ...sampleWorkerDetail(),
+                  detail: { ...sampleWorkerDetail().detail!, summary: reviewer },
+                }
+              : { threadId: "thr_1", detail: null, hostWarning: null },
         },
         experimental_fixedTabTarget: {
           tabId: "subagents",
@@ -336,16 +335,30 @@ describe("app.tsx frontend slots", () => {
         },
       },
     );
-    await waitFor(() => {
-      expect(
-        tab.inspection.rpcCalls.some(
-          (c) =>
-            c.method === "getSubagentDetail" &&
-            (c.input as { subagentId?: string }).subagentId === "sub-1",
-        ),
-      ).toBe(true);
-    });
+    const pill = (await tab.findAllByRole("button", { name: /Code Reviewer/ }))[0]!;
+    await waitFor(() => expect(pill.className).toContain("bg-secondary"));
     tab.lifecycle.unmount();
+  });
+
+  it("reads a list on screen again every minute, for the host to keep watching", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const slot = renderSlot(
+        app.threadInfoSections[0]!,
+        { threadId: "thr_1" } as never,
+        { rpc: { listSubagents: () => sampleListResult() } },
+      );
+      await slot.findByText("Code Reviewer");
+      const reads = () =>
+        slot.inspection.rpcCalls.filter(({ method }) => method === "listSubagents").length;
+      expect(reads()).toBe(1);
+      act(() => void vi.advanceTimersByTime(60_000));
+      await waitFor(() => expect(reads()).toBe(2));
+      slot.lifecycle.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens exactly the agent it is told to, listed or not", async () => {
@@ -570,7 +583,6 @@ describe("app.tsx frontend slots", () => {
             if (subagentId === "worker-1") return sampleWorkerDetail();
             return sampleWorkflowDetail();
           },
-          setThreadWatch: () => ({ ok: true }),
         },
       },
     );
@@ -654,7 +666,6 @@ describe("app.tsx frontend slots", () => {
             throw new Error("Thread B unreachable");
           },
           getSubagentDetail: () => sampleWorkflowDetail(),
-          setThreadWatch: () => ({ ok: true }),
         },
       },
     );
@@ -709,7 +720,6 @@ describe("app.tsx frontend slots", () => {
         rpc: {
           listSubagents: () => sampleListResult(),
           getSubagentDetail: () => sampleWorkflowDetail(),
-          setThreadWatch: () => ({ ok: true }),
         },
       },
     );

@@ -162,73 +162,7 @@ describe("server.ts orchestrator", () => {
     }
   });
 
-  it("forwards setThreadWatch to host and unwatches cleanly on dispose (Review Focus #4)", async () => {
-    const thread = makeThreadResponse({
-      id: "thr_3",
-      providerId: "agy",
-      environmentId: "env_3",
-      status: "active",
-    });
-
-    const hostCalls: string[] = [];
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "ideal-subagents",
-      sdk: {
-        threads: {
-          get: async () => thread,
-          events: {
-            list: async () => [
-              {
-                id: "ev_1",
-                scope: { kind: "thread" },
-                threadId: "thr_3",
-                seq: 1,
-                type: "thread/identity",
-                createdAt: 1796000000000,
-                data: {
-                  threadId: "thr_3",
-                  providerThreadId: "agy-conv-watch123",
-                  type: "thread/identity",
-                },
-              },
-            ],
-          },
-        },
-        environments: {
-          get: async () => ({ id: "env_3", hostId: "host_1" }),
-        },
-      },
-      experimental_callHostRpc: async ({ method }) => {
-        hostCalls.push(method);
-        if (method === "watchHostThread") return { watching: true };
-        if (method === "unwatchHostThread") return { removed: true };
-        return { summaries: [], truncated: false, warning: null };
-      },
-    });
-
-    await plugin(bb);
-    await harness.behavior.callRpc("setThreadWatch", {
-      threadId: "thr_3",
-      active: true,
-      viewerId: "pane-1",
-    });
-    expect(hostCalls).toContain("watchHostThread");
-
-    await harness.behavior.experimental_emitHostSignal("host_1", "changed", {
-      threadId: "thr_3",
-    });
-
-    await harness.behavior.callRpc("setThreadWatch", {
-      threadId: "thr_3",
-      active: false,
-      viewerId: "pane-1",
-    });
-    expect(hostCalls).toContain("unwatchHostThread");
-
-    await harness.lifecycle.dispose();
-  });
-
-  it("refcounts multi-pane viewers, prevents thread-switch orphan watches, and coalesces concurrent event loads (Critical #3 & Important #7)", async () => {
+  it("reads the events once for all who ask at the same time", async () => {
     const thread = makeThreadResponse({
       id: "thr_multi",
       providerId: "agy",
@@ -238,7 +172,6 @@ describe("server.ts orchestrator", () => {
 
     let eventListCalls = 0;
     let releaseEvents: () => void = () => {};
-    const hostCalls: string[] = [];
 
     const { bb, harness } = createFakePluginHost({
       pluginId: "ideal-subagents",
@@ -275,49 +208,21 @@ describe("server.ts orchestrator", () => {
           get: async () => ({ id: "env_m", hostId: "host_1" }),
         },
       },
-      experimental_callHostRpc: async ({ method }) => {
-        hostCalls.push(method);
-        if (method === "watchHostThread") return { watching: true };
-        if (method === "unwatchHostThread") return { removed: true };
-        return { summaries: [], truncated: false, warning: null };
-      },
+      experimental_callHostRpc: async () => ({
+        summaries: [],
+        truncated: false,
+        warning: null,
+      }),
     });
 
     await plugin(bb);
     try {
-      // 1. Concurrent listSubagents coalesce into ONE threads.events.list call
       const p1 = harness.behavior.callRpc("listSubagents", { threadId: "thr_multi" });
       const p2 = harness.behavior.callRpc("listSubagents", { threadId: "thr_multi" });
       await new Promise((r) => setTimeout(r, 15));
       releaseEvents();
       await Promise.all([p1, p2]);
       expect(eventListCalls).toBe(1);
-
-      // 2. Two panes watching the same thread: closing pane 1 must NOT unwatch
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_multi",
-        active: true,
-        viewerId: "pane-1",
-      });
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_multi",
-        active: true,
-        viewerId: "pane-2",
-      });
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_multi",
-        active: false,
-        viewerId: "pane-1",
-      });
-      expect(hostCalls.filter((c) => c === "unwatchHostThread")).toHaveLength(0);
-
-      // Closing pane 2 releases the last viewer and calls unwatchHostThread
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_multi",
-        active: false,
-        viewerId: "pane-2",
-      });
-      expect(hostCalls.filter((c) => c === "unwatchHostThread")).toHaveLength(1);
     } finally {
       await harness.lifecycle.dispose();
     }
@@ -387,7 +292,6 @@ describe("server.ts orchestrator", () => {
             warning: null,
           };
         }
-        if (method === "watchHostThread") return { watching: true };
         return { detail: null, warning: null };
       },
     });
@@ -414,19 +318,6 @@ describe("server.ts orchestrator", () => {
           parentThreadActive: false,
         },
       });
-
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_acp_agy",
-        active: true,
-        viewerId: "v1",
-      });
-      expect(
-        receivedInputs.some(
-          (call) =>
-            call.method === "watchHostThread" &&
-            (call.input as { providerKind?: string }).providerKind === "agy",
-        ),
-      ).toBe(true);
     } finally {
       await harness.lifecycle.dispose();
     }
@@ -497,7 +388,6 @@ describe("server.ts orchestrator", () => {
             warning: null,
           };
         }
-        if (method === "watchHostThread") return { watching: true };
         return { detail: null, warning: null };
       },
     });
@@ -525,19 +415,6 @@ describe("server.ts orchestrator", () => {
           parentThreadActive: true,
         },
       });
-
-      await harness.behavior.callRpc("setThreadWatch", {
-        threadId: "thr_zcode",
-        active: true,
-        viewerId: "v1",
-      });
-      expect(
-        receivedInputs.some(
-          (call) =>
-            call.method === "watchHostThread" &&
-            (call.input as { providerKind?: string }).providerKind === "zcode",
-        ),
-      ).toBe(true);
     } finally {
       await harness.lifecycle.dispose();
     }
@@ -661,6 +538,37 @@ describe("server.ts orchestrator", () => {
       );
       expect(counts).toEqual([2, 2, 2]);
       expect(reads).toBe(2);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("answers while the thread keeps advancing", async () => {
+    const thread = makeThreadResponse({ id: "thr_busy", providerId: "claude-code" });
+    let reads = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ideal-subagents",
+      sdk: {
+        threads: {
+          get: async () => thread,
+          events: {
+            list: async () => {
+              reads += 1;
+              if (reads > 20) throw new Error("reads on without end");
+              await harness.behavior.emitThreadEvent("experimental_thread.events", {
+                thread,
+                sequence: reads,
+              });
+              return [];
+            },
+          },
+        },
+      } as never,
+    });
+    await plugin(bb);
+    try {
+      await harness.behavior.callRpc("listSubagents", { threadId: "thr_busy" });
+      expect(reads).toBeLessThanOrEqual(2);
     } finally {
       await harness.lifecycle.dispose();
     }

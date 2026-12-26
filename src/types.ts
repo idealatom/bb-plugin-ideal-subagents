@@ -38,6 +38,8 @@ export const subagentTokensSchema = z
     input: z.number().int().nonnegative().nullable(),
     output: z.number().int().nonnegative().nullable(),
     cacheRead: z.number().int().nonnegative().nullable(),
+    /** Given instead by a source that does not tell them apart. */
+    total: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type SubagentTokens = z.infer<typeof subagentTokensSchema>;
@@ -61,8 +63,6 @@ export const subagentSummarySchema = z
     runningChildCount: z.number().int().nonnegative(),
     latestActivity: z.string().nullable(),
     tokens: subagentTokensSchema.nullable(),
-    /** Calls in the thread that launched or resumed this agent. */
-    callIds: z.array(z.string().min(1)).optional(),
   })
   .strict();
 export type SubagentSummary = z.infer<typeof subagentSummarySchema>;

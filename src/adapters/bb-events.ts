@@ -48,7 +48,7 @@ interface Agent {
   handbackDrafts: Map<string, string>;
   /** Background runs still going; they outlive the call that launched them. */
   liveTaskIds: Set<string>;
-  callIds: string[];
+  turnCount: number;
   /** The latest steps, as many as a detail shows. */
   steps: Map<string, SubagentStep>;
   stepCount: number;
@@ -126,9 +126,11 @@ function openStep(
       toolCalls: [],
     };
     agent.steps.set(key, step);
-    if (agent.steps.size > LIMITS.maxSteps) {
-      const [oldest] = agent.steps.keys();
-      agent.steps.delete(oldest!);
+    for (const [oldKey, old] of agent.steps) {
+      if (agent.steps.size <= LIMITS.maxSteps) break;
+      // Its end is yet to come, and has to find it.
+      if (old.status === "running") continue;
+      agent.steps.delete(oldKey);
       agent.clip.truncated = true;
     }
   }
@@ -216,7 +218,7 @@ export class SubagentReducer {
         handedBack: new Set(),
         handbackDrafts: new Map(),
         liveTaskIds: new Set(),
-        callIds: [],
+        turnCount: 0,
         steps: new Map(),
         stepCount: 0,
         toolCallCount: 0,
@@ -231,8 +233,8 @@ export class SubagentReducer {
   private recordCall(agent: Agent, callId: string): Call {
     let call = this.calls.get(callId);
     if (!call) {
-      agent.callIds.push(callId);
-      call = { id: callId, agent, turnIndex: agent.callIds.length };
+      agent.turnCount += 1;
+      call = { id: callId, agent, turnIndex: agent.turnCount };
       this.calls.set(callId, call);
     }
     return call;
@@ -480,6 +482,11 @@ export class SubagentReducer {
     return { summaries: items, truncated };
   }
 
+  /** The agent that a call in the thread launched or resumed, or `id` itself. */
+  agentIdOf(id: string): string {
+    return this.calls.get(id)?.agent.id ?? id;
+  }
+
   /** A copy, which later events leave as it is. */
   detail(id: string): SubagentDetail | null {
     const agent = this.agents.get(id);
@@ -535,8 +542,7 @@ export class SubagentReducer {
       tokens:
         tokens === null
           ? null
-          : { input: tokens, output: null, cacheRead: null },
-      callIds: [...agent.callIds],
+          : { input: null, output: null, cacheRead: null, total: tokens },
     };
   }
 }

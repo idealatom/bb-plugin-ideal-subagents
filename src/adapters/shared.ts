@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
   capList,
@@ -98,6 +98,15 @@ export class Clipper {
   }
 }
 
+/** What is at the path; null when that is nothing, or nothing we may see. */
+export function statOf(path: string): Stats | null {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether `candidate` lies strictly beneath `root` once both have their
  * symlinks resolved, so a link cannot lead a read out of the provider's folder.
@@ -114,10 +123,14 @@ export function isConfinedPath(
   const isMissing = (path: string) =>
     lstatSync(path, { throwIfNoEntry: false }) === undefined;
   let existing = target;
-  while (mayBeMissing && isMissing(existing) && dirname(existing) !== existing) {
-    existing = dirname(existing);
-  }
   try {
+    while (
+      mayBeMissing &&
+      isMissing(existing) &&
+      dirname(existing) !== existing
+    ) {
+      existing = dirname(existing);
+    }
     const path = relative(realpathSync(root), realpathSync(existing));
     if (path === "") return existing !== target;
     return !/^\.\.([\\/]|$)/u.test(path) && !isAbsolute(path);
@@ -133,7 +146,7 @@ const QUIET_AFTER_MS = 120_000;
  * while its file grows, and once that is quiet nobody knows how it went.
  */
 export function statusOfUnfinished(filePath: string): SubagentStatus {
-  const file = statSync(filePath, { throwIfNoEntry: false });
+  const file = statOf(filePath);
   return file && Date.now() - file.mtimeMs < QUIET_AFTER_MS
     ? "running"
     : "unknown";

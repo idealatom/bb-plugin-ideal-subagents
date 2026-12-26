@@ -58,24 +58,6 @@ export const hostContract = defineRpcContract({
     output: hostDetailOutputSchema,
     experimental_retryable: true,
   },
-  watchHostThread: {
-    input: z
-      .object({
-        threadId: z.string().min(1),
-        providerKind: hostProviderKindSchema,
-        providerThreadId: z.string().min(1),
-      })
-      .strict(),
-    output: z.object({ watching: z.boolean() }).strict(),
-  },
-  unwatchHostThread: {
-    input: z
-      .object({
-        threadId: z.string().min(1),
-      })
-      .strict(),
-    output: z.object({ removed: z.boolean() }).strict(),
-  },
 });
 
 export const hostSignals = {
@@ -104,16 +86,6 @@ export const serverRpcContract = defineRpcContract({
     output: subagentDetailResultSchema,
     tags: ({ threadId }) => [`subagents:${threadId}`],
   },
-  setThreadWatch: {
-    input: z
-      .object({
-        threadId: z.string().min(1),
-        active: z.boolean(),
-        viewerId: z.string().min(1),
-      })
-      .strict(),
-    output: z.object({ ok: z.boolean() }).strict(),
-  },
 });
 
-export type ServerRpcContract = typeof serverRpcContract;
+

@@ -118,8 +118,7 @@ export async function copyWithToast(text: string, what: string): Promise<void> {
 
 export function formatTokensSummary(tokens: SubagentTokens | null): string | null {
   if (!tokens) return null;
-  const total =
-    (tokens.input ?? 0) + (tokens.output ?? 0);
+  const total = tokens.total ?? (tokens.input ?? 0) + (tokens.output ?? 0);
   if (total <= 0) return null;
   return `${formatCompactCount(total)} tok`;
 }

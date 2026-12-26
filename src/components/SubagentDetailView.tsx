@@ -25,6 +25,7 @@ function Header({ detail }: { detail: SubagentDetail }) {
   const { summary } = detail;
   const { tokens } = summary;
   const tokenCounts = [
+    { count: tokens?.total, unit: "tokens" },
     { count: tokens?.input, unit: "in" },
     { count: tokens?.output, unit: "out" },
     { count: tokens?.cacheRead || null, unit: "cache" },
@@ -52,7 +53,9 @@ function Header({ detail }: { detail: SubagentDetail }) {
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-subtle-foreground">
         {facts.map((fact, position) => (
-          <span key={position}>{fact}</span>
+          <span key={position} className="empty:hidden">
+            {fact}
+          </span>
         ))}
       </div>
     </div>

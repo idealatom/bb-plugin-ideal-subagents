@@ -27,6 +27,7 @@ import {
   emptyList,
   isConfinedPath,
   parseRecord,
+  statOf,
   statusOfUnfinished,
   toIso,
   type HostListResult,
@@ -49,12 +50,8 @@ function zcodeHomes(): string[] {
   ];
 }
 
-function isExistingDir(p: string): boolean {
-  try {
-    return statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
+function isExistingDir(path: string): boolean {
+  return statOf(path)?.isDirectory() ?? false;
 }
 
 /** The thread's agents folder, or where it will appear while there is none. */
