@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractProviderThreadId,
+  isSubagentEvent,
   reduceBbEventsToSubagents,
   type RawBbThreadEvent,
 } from "../src/adapters/bb-events.js";
@@ -779,5 +780,116 @@ describe("bb-events adapter", () => {
     expect(afterTurn2.details.get("ref-mt")!.finalOutput).toBe(
       "Turn 2 real summary",
     );
+  });
+
+  const childItem = (
+    sequence: number,
+    type: string,
+    parentToolCallId: string | null,
+    item: Record<string, unknown>,
+  ): RawBbThreadEvent => ({
+    sequence,
+    type,
+    itemKind: String(item.type),
+    parentToolCallId,
+    createdAt: 1_796_000_000_000 + sequence * 1_000,
+    data: { item },
+  });
+  const agentTask = (id: string, taskStatus: string, extra = {}) => ({
+    type: "backgroundTask",
+    id,
+    familyId: "family-1",
+    taskType: "local_agent",
+    description: "Port adapters",
+    status: taskStatus === "running" ? "pending" : taskStatus,
+    taskStatus,
+    ...extra,
+  });
+  const launch = [
+    childItem(1, "item/started", null, {
+      type: "delegation",
+      id: "del-1",
+      childRef: "agent-1",
+      label: "Port adapters",
+      status: "pending",
+    }),
+    childItem(2, "item/started", "del-1", agentTask("task-1", "running")),
+    childItem(3, "item/completed", null, {
+      type: "delegation",
+      id: "del-1",
+      childRef: "agent-1",
+      label: "Port adapters",
+      status: "completed",
+      summary: "Async agent launched successfully.",
+    }),
+  ];
+
+  it("keeps a background agent running until its own task finishes", () => {
+    const live = reduceBbEventsToSubagents(launch);
+    expect(live.summaries).toHaveLength(1);
+    expect(live.summaries[0]).toMatchObject({ status: "running", finishedAt: null });
+    expect(live.details.get("agent-1")!.finalOutput).toBeNull();
+
+    for (const outcome of ["completed", "failed"] as const) {
+      const done = reduceBbEventsToSubagents([
+        ...launch,
+        childItem(60, "item/backgroundTask/completed", "del-1", agentTask("task-1", outcome)),
+      ]);
+      expect(done.summaries[0]!.status).toBe(outcome);
+      expect(done.summaries[0]!.finishedAt).toBe(
+        new Date(1_796_000_060_000).toISOString(),
+      );
+    }
+  });
+
+  it("shows a resumed agent as the same agent running another turn", () => {
+    const resumed = [
+      ...launch,
+      childItem(60, "item/backgroundTask/completed", "del-1", agentTask("task-1", "completed")),
+      childItem(70, "item/started", "send-1", agentTask("task-2", "running")),
+      childItem(71, "item/completed", "send-1", {
+        type: "commandExecution",
+        id: "cmd-1",
+        command: "bun test",
+        status: "completed",
+        exitCode: 0,
+      }),
+    ];
+    const live = reduceBbEventsToSubagents(resumed);
+    expect(live.summaries).toHaveLength(1);
+    expect(live.summaries[0]).toMatchObject({
+      status: "running",
+      startedAt: new Date(1_796_000_070_000).toISOString(),
+    });
+    expect(live.details.get("agent-1")!.steps.at(-1)).toMatchObject({
+      turnIndex: 2,
+      toolCalls: [{ summary: "bun test", exitCode: 0 }],
+    });
+
+    const done = reduceBbEventsToSubagents([
+      ...resumed,
+      childItem(80, "item/backgroundTask/completed", "send-1", agentTask("task-2", "completed")),
+    ]);
+    expect(done.summaries[0]!.status).toBe("completed");
+  });
+
+  it("does not fail an agent because of its background shell command", () => {
+    const { summaries } = reduceBbEventsToSubagents([
+      ...launch,
+      childItem(10, "item/backgroundTask/completed", "del-1", {
+        ...agentTask("bash-1", "failed"),
+        taskType: "local_bash",
+      }),
+    ]);
+    expect(summaries[0]!.status).toBe("running");
+  });
+
+  it("tells subagent events from the thread's own", () => {
+    expect(launch.every(isSubagentEvent)).toBe(true);
+    expect(
+      isSubagentEvent(
+        childItem(4, "item/completed", null, { type: "commandExecution", id: "own" }),
+      ),
+    ).toBe(false);
   });
 });

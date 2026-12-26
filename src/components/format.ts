@@ -64,7 +64,8 @@ export function formatDuration(
   status?: SubagentStatus,
 ): string | null {
   let ms = durationMs;
-  if (ms === null && status === "running" && startedAt) {
+  // Progress reports lag behind a live agent, so its clock runs from the start.
+  if (status === "running" && startedAt) {
     const start = Date.parse(startedAt);
     if (Number.isFinite(start)) {
       ms = Math.max(0, Date.now() - start);

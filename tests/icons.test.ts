@@ -7,12 +7,14 @@ import { describe, expect, it } from "vitest";
  * Unknown Lucide names silently fall back to `Zap` in BB's UI.
  */
 const VERIFIED_BB_ICONS = new Set([
+  "AiBrain01",
   "AlertCircle",
   "ArrowLeft",
   "ArrowReloadHorizontal",
   "ArrowUpRight",
   "Bot",
   "Brain",
+  "Browser",
   "Check",
   "ChevronDown",
   "ChevronLeft",
@@ -23,12 +25,18 @@ const VERIFIED_BB_ICONS = new Set([
   "Code",
   "Copy",
   "Download",
+  "EditFile",
   "Eye",
   "FileText",
   "GitBranch",
+  "Globe",
   "Info",
   "Maximize2",
   "RotateCcw",
+  "Search",
+  "Spinner",
+  "Terminal",
+  "Toolbox",
   "UserRound",
   "UserRoundPlus",
   "Workflow",
@@ -45,6 +53,8 @@ describe("BB icon names", () => {
 
     const files = [
       "app.tsx",
+      "src/components/ActivityTimeline.tsx",
+      "src/components/StatusIcon.tsx",
       "src/components/SubagentsInfoSection.tsx",
       "src/components/SubagentsContextCard.tsx",
       "src/components/SubagentsPanelTab.tsx",
@@ -54,7 +64,8 @@ describe("BB icon names", () => {
       const content = readFileSync(path.join(root, rel), "utf8");
       const matches = [
         ...content.matchAll(/<BbIcon[^>]*\bname="([A-Za-z0-9]+)"/g),
-        ...content.matchAll(/\bicon:\s*"([A-Za-z0-9]+)"/g),
+        ...content.matchAll(/\b(?:icon|name):\s*"([A-Za-z0-9]+)"/g),
+        ...content.matchAll(/\bicon="([A-Za-z0-9]+)"/g),
       ];
       for (const m of matches) {
         const iconName = m[1]!;

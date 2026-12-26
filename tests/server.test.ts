@@ -529,4 +529,64 @@ describe("server.ts orchestrator", () => {
       await harness.lifecycle.dispose();
     }
   });
+
+  it("re-reads events only after the thread advances", async () => {
+    const thread = makeThreadResponse({ id: "thr_cache", providerId: "claude-code" });
+    const reads: Array<string | undefined> = [];
+    const all = [1, 2].map((seq) => ({
+      id: `ev_${seq}`,
+      scope: { kind: "thread" as const },
+      threadId: "thr_cache",
+      seq,
+      type: "item/started" as const,
+      itemKind: "delegation",
+      createdAt: 1796000000000 + seq,
+      data: {
+        item: {
+          type: "delegation",
+          id: `del-${seq}`,
+          childRef: `ref-${seq}`,
+          label: `Agent ${seq}`,
+          status: "pending",
+        },
+      },
+    }));
+    let visible = 1;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "subagents-inspector",
+      sdk: {
+        threads: {
+          get: async () => thread,
+          events: {
+            list: async (args: { afterSeq?: string }) => {
+              reads.push(args.afterSeq);
+              return all.slice(0, visible).filter((e) => e.seq > Number(args.afterSeq ?? 0));
+            },
+          },
+        },
+      } as never,
+    });
+    await plugin(bb);
+    const count = async () =>
+      (
+        (await harness.behavior.callRpc("listSubagents", {
+          threadId: "thr_cache",
+        })) as { subagents: unknown[] }
+      ).subagents.length;
+    try {
+      expect(await count()).toBe(1);
+      expect(await count()).toBe(1);
+      expect(reads).toEqual([undefined]);
+
+      visible = 2;
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread,
+        sequence: 2,
+      });
+      expect(await count()).toBe(2);
+      expect(reads).toEqual([undefined, "1"]);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
 });

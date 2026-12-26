@@ -7,6 +7,7 @@ import { SubagentsContextCard } from "./src/components/SubagentsContextCard.js";
 import { SubagentsInfoSection } from "./src/components/SubagentsInfoSection.js";
 import { SubagentsPanelTab } from "./src/components/SubagentsPanelTab.js";
 import { TaskPromptTab } from "./src/components/TaskPromptViewer.js";
+import { TimelineClicks } from "./src/components/TimelineClicks.js";
 import { useSubagentsList } from "./src/components/useSubagents.js";
 
 function useSubagentsTabVisible({ threadId }: { threadId: string }): boolean {
@@ -15,6 +16,12 @@ function useSubagentsTabVisible({ threadId }: { threadId: string }): boolean {
 }
 
 export default definePluginApp((app) => {
+  // Draws nothing; this slot mounts once per visible thread, beside its panel.
+  app.slots.experimental_threadHeaderRow({
+    id: "timeline-clicks",
+    component: TimelineClicks,
+  });
+
   app.slots.experimental_threadInfoSection({
     id: "subagents",
     group: experimental_THREAD_INFO_SECTION_GROUPS.related,

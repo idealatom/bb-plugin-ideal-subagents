@@ -1,5 +1,4 @@
 import {
-  experimental_Icon as BbIcon,
   experimental_InfoList as InfoList,
   experimental_InfoListRow as InfoListRow,
   experimental_InfoSection as InfoSection,
@@ -13,45 +12,8 @@ import {
   formatStatusLabel,
   formatTokensSummary,
 } from "./format.js";
+import { StatusIcon } from "./StatusIcon.js";
 import { useSubagentsList } from "./useSubagents.js";
-
-function StatusGlyph({ status }: { status: SubagentSummary["status"] }) {
-  if (status === "running") {
-    return (
-      <span
-        className="inline-flex size-3.5 items-center justify-center"
-        aria-label="Running"
-      >
-        <span className="size-2 animate-pulse rounded-full bg-primary" />
-      </span>
-    );
-  }
-  if (status === "failed") {
-    return (
-      <BbIcon
-        name="AlertCircle"
-        className="size-3.5 text-destructive"
-        aria-label="Failed"
-      />
-    );
-  }
-  if (status === "unknown") {
-    return (
-      <BbIcon
-        name="CircleQuestion"
-        className="size-3.5 text-muted-foreground"
-        aria-label="Unknown"
-      />
-    );
-  }
-  return (
-    <BbIcon
-      name="Check"
-      className="size-3.5 text-muted-foreground"
-      aria-label="Completed"
-    />
-  );
-}
 
 function buildRowContext(item: SubagentSummary): string {
   const parts: string[] = [];
@@ -102,7 +64,7 @@ export function SubagentsInfoSection({ threadId }: ExperimentalThreadInfoProps) 
           );
           return (
             <InfoListRow
-              leading={<StatusGlyph status={item.status} />}
+              leading={<StatusIcon status={item.status} />}
               leadingLabel={formatStatusLabel(item.status)}
               name={item.title}
               context={buildRowContext(item)}

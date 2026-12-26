@@ -233,6 +233,22 @@ function extractToolOutput(item: Record<string, unknown>): string | null {
   return null;
 }
 
+/** Whether an event can affect a subagent; the thread's own activity cannot. */
+export function isSubagentEvent(event: RawBbThreadEvent): boolean {
+  if (event.itemKind === "delegation" || event.itemKind === "backgroundTask") {
+    return true;
+  }
+  const data = asRecord(event.data);
+  const item = asRecord(data?.item);
+  return (
+    item?.type === "delegation" ||
+    item?.type === "backgroundTask" ||
+    asString(event.parentToolCallId) !== null ||
+    asString(data?.parentToolCallId) !== null ||
+    asString(item?.parentToolCallId) !== null
+  );
+}
+
 export function extractProviderThreadId(
   events: readonly RawBbThreadEvent[],
 ): string | null {
@@ -272,6 +288,8 @@ interface MutableSubagent {
   handbackInvocationIds: Set<string>;
   pendingHandbackByToolId: Map<string, string>;
   turnCount: number;
+  /** Background runs still going; they outlive the tool call that launched them. */
+  liveTaskIds: Set<string>;
   invocationIds: Set<string>;
   stepOrder: string[];
   stepsByKey: Map<string, SubagentStep>;
@@ -306,6 +324,7 @@ function createMutable(
     handbackInvocationIds: new Set<string>(),
     pendingHandbackByToolId: new Map<string, string>(),
     turnCount: 0,
+    liveTaskIds: new Set<string>(),
     invocationIds: new Set<string>(),
     stepOrder: [],
     stepsByKey: new Map<string, SubagentStep>(),
@@ -403,6 +422,9 @@ export function reduceBbEventsToSubagents(
 ): ReducedBbEvents {
   const groups = new Map<string, MutableSubagent>();
   const invocationToGroup = new Map<string, { groupId: string; turnIndex: number }>();
+  // An agent keeps its familyId when a later message resumes it.
+  const familyToGroup = new Map<string, string>();
+  const reasoningStartedAt = new Map<string, string>();
 
   const ensureStep = (
     group: MutableSubagent,
@@ -537,18 +559,27 @@ export function reduceBbEventsToSubagents(
         if (bounded.truncated) group.truncated = true;
       }
 
+      // A background launch completes its tool call at once and returns launch
+      // metadata, not a result; the agent's own task reports how it went.
+      const launchedInBackground = group.liveTaskIds.size > 0;
       const status = mapStatus(item.status);
-      if (status !== "unknown") group.status = status;
-      if (status === "completed" || status === "failed") {
-        group.finishedAt = ts ?? group.finishedAt;
-        group.latestActivity = status === "failed" ? "Failed" : "Completed";
-      } else if (status === "running") {
-        group.finishedAt = null;
-        group.latestActivity = group.latestActivity ?? "Running…";
+      if (!launchedInBackground) {
+        if (status !== "unknown") group.status = status;
+        if (status === "completed" || status === "failed") {
+          group.finishedAt = ts ?? group.finishedAt;
+          group.latestActivity = status === "failed" ? "Failed" : "Completed";
+        } else if (status === "running") {
+          group.finishedAt = null;
+          group.latestActivity = group.latestActivity ?? "Running…";
+        }
       }
 
       const summaryText = asString(item.summary) ?? asString(item.output);
-      if (summaryText && !group.handbackInvocationIds.has(itemId)) {
+      if (
+        summaryText &&
+        !launchedInBackground &&
+        !group.handbackInvocationIds.has(itemId)
+      ) {
         const bounded = truncateText(summaryText, LIMITS.maxPromptOrOutputBytes);
         group.finalOutput = bounded.value;
         if (bounded.truncated) group.truncated = true;
@@ -559,11 +590,26 @@ export function reduceBbEventsToSubagents(
 
     // 3. Background tasks — exclude bash/shell; merge child metadata; allow standalone agent/workflow
     if (itemType === "backgroundTask") {
-      const parentMapping =
+      const isAgentTask = !EXCLUDED_BG_TASK_TYPES.has(
+        (asString(item.taskType) ?? "").toLowerCase(),
+      );
+      const familyId = isAgentTask ? asString(item.familyId) : null;
+      let parentMapping =
         parentToolCallId !== null ? invocationToGroup.get(parentToolCallId) : undefined;
+      const resumedGroup =
+        !parentMapping && familyId !== null
+          ? groups.get(familyToGroup.get(familyId) ?? "")
+          : undefined;
+      if (resumedGroup && parentToolCallId !== null) {
+        resumedGroup.turnCount += 1;
+        resumedGroup.startedAt = ts ?? resumedGroup.startedAt;
+        parentMapping = { groupId: resumedGroup.id, turnIndex: resumedGroup.turnCount };
+        invocationToGroup.set(parentToolCallId, parentMapping);
+      }
       if (parentMapping) {
         const parentGroup = groups.get(parentMapping.groupId);
-        if (parentGroup) {
+        if (parentGroup && isAgentTask) {
+          if (familyId !== null) familyToGroup.set(familyId, parentGroup.id);
           recordUsage(parentGroup, `bg:${itemId}`, asRecord(item.usage));
           const summaryText = asString(item.summary);
           if (
@@ -581,7 +627,19 @@ export function reduceBbEventsToSubagents(
           const model = asString(item.model);
           if (model) parentGroup.model = model;
           const bgStatus = mapStatus(item.taskStatus ?? item.status);
-          if (bgStatus === "failed") parentGroup.status = "failed";
+          if (bgStatus === "running") {
+            parentGroup.liveTaskIds.add(itemId);
+            parentGroup.status = "running";
+            parentGroup.finishedAt = null;
+          } else if (bgStatus !== "unknown") {
+            parentGroup.liveTaskIds.delete(itemId);
+            if (parentGroup.liveTaskIds.size === 0) {
+              parentGroup.status = bgStatus;
+              parentGroup.finishedAt = ts ?? parentGroup.finishedAt;
+              parentGroup.latestActivity =
+                bgStatus === "failed" ? "Failed" : "Completed";
+            }
+          }
         }
         continue;
       }
@@ -716,6 +774,7 @@ export function reduceBbEventsToSubagents(
     if (itemType === "reasoning") {
       const thinkingText = extractReasoningText(item);
       const stepKey = `reason:${itemId}`;
+      if (event.type === "item/started" && ts) reasoningStartedAt.set(itemId, ts);
       const existing = group.stepsByKey.get(stepKey);
       if (!thinkingText) {
         if (existing && event.type === "item/completed") {
@@ -732,6 +791,10 @@ export function reduceBbEventsToSubagents(
       );
       const bounded = truncateText(thinkingText, LIMITS.maxThinkingBytes);
       step.thinking = bounded.value;
+      const startedAt = reasoningStartedAt.get(itemId);
+      if (event.type === "item/completed" && ts && startedAt) {
+        step.thinkingMs = Math.max(0, Date.parse(ts) - Date.parse(startedAt));
+      }
       if (bounded.truncated) group.truncated = true;
       group.latestActivity = "Thinking…";
       continue;
@@ -812,6 +875,8 @@ export function reduceBbEventsToSubagents(
       if (bounded.truncated) group.truncated = true;
     }
 
+    const exitCode = asNumber(item.exitCode);
+
     const existingToolRef = group.toolCallKeys.get(itemId);
     if (existingToolRef) {
       const step = group.stepsByKey.get(existingToolRef.stepKey);
@@ -820,6 +885,7 @@ export function reduceBbEventsToSubagents(
         existingTc.status = toolStatus;
         if (summary) existingTc.summary = summary;
         if (outputPreview !== null) existingTc.outputPreview = outputPreview;
+        if (exitCode !== null) existingTc.exitCode = exitCode;
         if (step.timestamp && ts) {
           const diff = Date.parse(ts) - Date.parse(step.timestamp);
           if (Number.isFinite(diff) && diff >= 0) {
@@ -838,6 +904,7 @@ export function reduceBbEventsToSubagents(
         status: toolStatus,
         durationMs: null,
         outputPreview,
+        exitCode,
       };
       step.toolCalls.push(tc);
       group.toolCallKeys.set(itemId, {
@@ -893,6 +960,7 @@ export function reduceBbEventsToSubagents(
         ? truncateChars(group.latestActivity, 160).value
         : null,
       tokens: usage.tokens,
+      callIds: [...group.invocationIds],
     };
     summaryById.set(group.id, summary);
     if (group.parentId !== null) {

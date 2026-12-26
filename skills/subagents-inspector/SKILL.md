@@ -7,8 +7,8 @@ description: Explain, configure, or inspect the Subagents Inspector BB plugin, w
 
 The `subagents-inspector` plugin (`bb-plugin-subagents-inspector`) displays subagents and workflow runs spawned inside a BB thread in two native surfaces:
 
-1. **Thread Info tab -> Subagents section:** Compact list of top-level subagents and workflows with status, step/worker counts, and duration. Hidden when the thread has 0 subagents.
-2. **Right side panel -> Subagents tab:** Full inspector showing subagent switcher pills, drill-down into workflow workers and depth 2-3 nested subagents, collapsible `Task prompt`, `Thinking` blocks, expandable `Tool calls`, and Markdown `Final output`.
+1. **Thread Info tab -> Subagents section:** Compact list of top-level subagents and workflows with a status icon (running, done, failed, unknown; the same icon everywhere), step/worker counts, and duration. Hidden when the thread has 0 subagents.
+2. **Right side panel -> Subagents tab:** Full inspector showing subagent switcher pills, drill-down into workflow workers and depth 2-3 nested subagents, collapsible `Task prompt`, activity drawn like bb's own timeline (open while the agent works, folded to `Worked for …` once it finishes), and the Markdown final output.
 
 ## Settings
 
@@ -27,7 +27,7 @@ bb plugin rpc call subagents-inspector getSubagentDetail --input-file <(printf '
 
 ## Supported Providers & Boundaries
 
-- **Native BB events (`claude-code`, `codex`, `cursor`, `grok`, `pi`, future providers):** Reads `delegation`, agent/workflow `backgroundTask`, and `parentToolCallId` events through `bb.sdk.threads.events.list`. Excludes `local_bash` shell commands and groups multi-turn persistent `childRef` delegations into one logical card.
+- **Native BB events (`claude-code`, `codex`, `cursor`, `grok`, `pi`, future providers):** Reads `delegation`, agent/workflow `backgroundTask`, and `parentToolCallId` events through `bb.sdk.threads.events.list`. Excludes `local_bash` shell commands and groups multi-turn persistent `childRef` delegations, and runs resumed under the same `familyId`, into one logical card. A background agent stays `running` until its own `backgroundTask` ends; the launching tool call completes at once and says nothing about the outcome.
 - **Antigravity (`acp-antigravity` & `agy`):** Reads `~/.gemini/antigravity-cli/brain/<providerThreadId>/.system_generated/` on the thread's host (`invoke_subagent` transcripts + `run_workflow` task logs and worker transcripts). Ignores async `run_command` logs.
 - **OpenCode (`acp-opencode`):** Reads `~/.local/share/opencode/opencode.db` read-only via Node's built-in `node:sqlite`.
 - **Kimi Code (`acp-kimi-code`):** Probes `KIMI_CODE_HOME`, `~/.kimi-code`, and `~/.kimi` session subagent logs.

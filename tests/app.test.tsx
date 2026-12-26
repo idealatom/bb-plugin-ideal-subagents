@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import type React from "react";
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type {
   SubagentDetailResult,
   SubagentsListResult,
 } from "../src/types.js";
+import { AgentMessage } from "../src/components/AgentMessage.js";
+import { formatDuration } from "../src/components/format.js";
 import { makePromptFilename } from "../src/components/TaskPromptViewer.js";
 
 afterEach(() => {
@@ -231,6 +233,178 @@ describe("app.tsx frontend slots", () => {
     shown.lifecycle.unmount();
   });
 
+  it("lists four agents in the Context Card before its \"more\" toggle", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const base = sampleListResult().subagents[1]!;
+    const card = renderSlot(
+      app.threadContextCardSections.find((s) => s.id === "subagents")!,
+      { threadId: "thr_1", projectId: "proj_1", environment: null },
+      {
+        rpc: {
+          listSubagents: () => ({
+            ...sampleListResult(),
+            subagents: [1, 2, 3, 4, 5, 6].map((n) => ({
+              ...base,
+              id: `sub-${n}`,
+              title: `Agent ${n}`,
+            })),
+          }),
+        },
+      },
+    );
+    // bb's own list draws the "N more" toggle; the test host only records the limit.
+    await card.findByText(/Agent 6/);
+    expect(card.container.querySelector("ul")?.dataset.limit).toBe("4");
+    card.lifecycle.unmount();
+  });
+
+  it("opens a subagent clicked in the thread in its tab, and leaves other rows and threads alone", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const openTab = vi.fn(() => true);
+    const expandInPlace = vi.fn();
+    const rows = render(
+      <>
+        {[
+          "thr_1:delegation:call-1",
+          "thr_1:command:call-2",
+          "thr_2:delegation:call-3",
+        ].map((id) => (
+          <div key={id} data-timeline-row-id={id}>
+            <button type="button" aria-expanded={false} onClick={expandInPlace}>
+              <span>{id}</span>
+            </button>
+          </div>
+        ))}
+      </>,
+    );
+    const slot = renderSlot(
+      app.threadHeaderRows.find((s) => s.id === "timeline-clicks")!,
+      { threadId: "thr_1", projectId: "proj_1", environment: null },
+      { experimental_panel: { openTab } },
+    );
+
+    fireEvent.click(rows.getByText("thr_1:delegation:call-1"));
+    expect(openTab).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tab: { id: "subagents", context: { kind: "thread" }, availability: "fixed" },
+        target: { subagentId: "call-1" },
+      }),
+    );
+    expect(expandInPlace).not.toHaveBeenCalled();
+
+    fireEvent.click(rows.getByText("thr_1:command:call-2"));
+    fireEvent.click(rows.getByText("thr_2:delegation:call-3"));
+    expect(openTab).toHaveBeenCalledTimes(1);
+    expect(expandInPlace).toHaveBeenCalledTimes(2);
+    slot.lifecycle.unmount();
+  });
+
+  it("selects the agent that a call id from the thread launched", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const list = sampleListResult();
+    list.subagents[1]!.callIds = ["call-1"];
+    const tabSlot = app.tabs.find((t) => t.id === "subagents")!;
+    const tab = renderSlot(
+      { component: tabSlot.component as React.ComponentType<{ threadId: string }> },
+      { threadId: "thr_1" },
+      {
+        rpc: {
+          listSubagents: () => list,
+          getSubagentDetail: () => sampleWorkerDetail(),
+          setThreadWatch: () => ({ ok: true }),
+        },
+        experimental_fixedTabTarget: {
+          tabId: "subagents",
+          target: { subagentId: "call-1" },
+        },
+      },
+    );
+    await waitFor(() => {
+      expect(
+        tab.inspection.rpcCalls.some(
+          (c) =>
+            c.method === "getSubagentDetail" &&
+            (c.input as { subagentId?: string }).subagentId === "sub-1",
+        ),
+      ).toBe(true);
+    });
+    tab.lifecycle.unmount();
+  });
+
+  it("hands text selected in a subagent's message to the thread's own selection menu", async () => {
+    const onSelectProse = vi.fn();
+    const HostMessage = (_props: { onSelectProse: typeof onSelectProse }) => (
+      <div data-markdown-preview="">Main thread message</div>
+    );
+    const view = render(
+      <>
+        <div data-timeline-row-list="top-level">
+          <div data-timeline-row-id="thr_1:assistant:m1">
+            <HostMessage onSelectProse={onSelectProse} />
+          </div>
+        </div>
+        <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />
+        <p>{" "}</p>
+        <p>Below the message</p>
+      </>,
+    );
+    const rect = new DOMRect(10, 20, 80, 16);
+    Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
+    const message = view.getByText("Agent result");
+    window.getSelection()!.selectAllChildren(message);
+    fireEvent.pointerUp(document.body, { clientX: 40, clientY: 30 });
+    await waitFor(() => {
+      expect(onSelectProse).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "Agent result", rect }),
+      );
+    });
+
+    // Dragged past the end, still only the message's text; then into other text.
+    const range = document.createRange();
+    range.setStart(message, 0);
+    range.setEndBefore(view.getByText("Below the message"));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.pointerUp(message);
+    await waitFor(() => expect(onSelectProse).toHaveBeenCalledTimes(2));
+
+    range.setEndAfter(view.getByText("Below the message"));
+    fireEvent.pointerUp(message);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(onSelectProse).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts a live agent's time from its start, not from its last progress report", () => {
+    const startedAt = new Date(Date.now() - 90_000).toISOString();
+    expect(formatDuration(2_000, startedAt, "running")).toBe("1m 30s");
+    expect(formatDuration(2_000, startedAt, "completed")).toBe("2s");
+  });
+
+  it("draws the same status icon in the Context Card and the Info section", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const base = sampleListResult().subagents[1]!;
+    const statuses = ["running", "completed", "failed", "unknown"] as const;
+    const list: SubagentsListResult = {
+      ...sampleListResult(),
+      subagents: statuses.map((status) => ({ ...base, id: status, status })),
+    };
+    const sections = [
+      app.threadContextCardSections.find((s) => s.id === "subagents")!,
+      app.threadInfoSections.find((s) => s.id === "subagents")!,
+    ];
+    for (const section of sections) {
+      const slot = renderSlot(
+        section,
+        { threadId: "thr_1", projectId: "proj_1", environment: null },
+        { rpc: { listSubagents: () => list } },
+      );
+      for (const label of ["Running", "Done", "Failed", "Unknown"]) {
+        expect((await slot.findAllByLabelText(label)).length).toBeGreaterThan(0);
+      }
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("renders Subagents tab with switcher, thinking, tool calls, drill-down into workers, and Back breadcrumb", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const tabSlot = app.tabs.find(
@@ -270,11 +444,20 @@ describe("app.tsx frontend slots", () => {
 
     // Drill down into worker
     fireEvent.click(slot.getByText("Analyze batch 001"));
+
+    // A finished agent shows its result with the activity folded
+    const worked = await slot.findByRole("button", { name: /Worked for 28s/ });
+    expect(worked.getAttribute("aria-expanded")).toBe("false");
+    expect(slot.getByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+    expect(slot.queryByText("read_file")).toBeNull();
+
+    fireEvent.click(worked);
     expect(
       await slot.findByText("Checking module dependencies and export boundaries carefully."),
     ).toBeTruthy();
     expect(slot.getByText("read_file")).toBeTruthy();
-    expect(slot.getByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: /Worked for 28s/ }));
+    expect(slot.queryByText("read_file")).toBeNull();
 
     // Back breadcrumb returns to parent workflow
     const backBtn = slot.getByRole("button", { name: /Back to Analyze project modules/i });
@@ -441,7 +624,7 @@ describe("app.tsx frontend slots", () => {
       await promptSlot.findByText("analyze-project-modules-prompt.md"),
     ).toBeTruthy();
     expect(
-      promptSlot.getByText(/Workflow script: \/tmp\/analyze\.py/),
+      await promptSlot.findByText(/Workflow script: \/tmp\/analyze\.py/),
     ).toBeTruthy();
 
     const rawBtn = promptSlot.getByRole("button", { name: /^Raw$/i });

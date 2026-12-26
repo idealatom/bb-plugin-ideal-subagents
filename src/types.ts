@@ -59,6 +59,8 @@ export const subagentSummarySchema = z
     runningChildCount: z.number().int().nonnegative(),
     latestActivity: z.string().nullable(),
     tokens: subagentTokensSchema.nullable(),
+    /** Calls in the thread that launched or resumed this agent. */
+    callIds: z.array(z.string().min(1)).optional(),
   })
   .strict();
 export type SubagentSummary = z.infer<typeof subagentSummarySchema>;
@@ -78,6 +80,7 @@ export const subagentToolCallSchema = z
     status: subagentToolCallStatusSchema,
     durationMs: z.number().int().nonnegative().nullable(),
     outputPreview: z.string().nullable(),
+    exitCode: z.number().int().nullable().optional(),
   })
   .strict();
 export type SubagentToolCall = z.infer<typeof subagentToolCallSchema>;
@@ -90,6 +93,7 @@ export const subagentStepSchema = z
     status: subagentToolCallStatusSchema,
     model: z.string().nullable(),
     thinking: z.string().nullable(),
+    thinkingMs: z.number().int().nonnegative().nullable().optional(),
     text: z.string().nullable(),
     toolCalls: z.array(subagentToolCallSchema),
   })

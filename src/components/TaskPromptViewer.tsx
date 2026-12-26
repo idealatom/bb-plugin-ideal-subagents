@@ -14,6 +14,7 @@ import {
   TASK_PROMPT_TAB_REF,
   parseTaskPromptTabParams,
 } from "./format.js";
+import { TimelineRow } from "./ActivityTimeline.js";
 import { useSubagentDetail, useSubagentsList } from "./useSubagents.js";
 
 export function makePromptFilename(
@@ -85,87 +86,63 @@ export function TaskPromptSection({
   };
 
   return (
-    <div className="rounded-lg border border-border bg-card">
-      <div className="flex items-center gap-1.5 px-3 py-2">
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
-        >
-          <BbIcon name="FileText" className="size-3.5 shrink-0 opacity-80" />
-          <span className="truncate">Task prompt</span>
-        </button>
-
-        {open && (
-          <>
-            <button
-              type="button"
-              onClick={() =>
-                setViewMode((m) => (m === "preview" ? "raw" : "preview"))
-              }
-              title={
-                viewMode === "preview"
-                  ? "Show raw prompt text"
-                  : "Show rendered Markdown"
-              }
-              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
-              <BbIcon
-                name={viewMode === "preview" ? "Code" : "Eye"}
-                className="size-3"
-              />
-              <span>{viewMode === "preview" ? "Raw" : "MD"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCopyPrompt()}
-              title="Copy task prompt"
-              aria-label="Copy task prompt"
-              className="inline-flex shrink-0 items-center rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
-              <BbIcon name="Copy" className="size-3" />
-            </button>
-          </>
-        )}
-
-        <button
-          type="button"
-          onClick={handleOpenTab}
-          title="Open Task prompt in new tab"
-          aria-label="Open Task prompt in new tab"
-          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <span>.md</span>
-          <BbIcon name="ArrowUpRight" className="size-3" />
-        </button>
-
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          aria-label={open ? "Collapse task prompt" : "Expand task prompt"}
-          className="inline-flex shrink-0 items-center rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <BbIcon
-            name={open ? "ChevronDown" : "ChevronRight"}
-            className="size-3.5"
-          />
-        </button>
-      </div>
-
-      {open && (
-        <div className="max-h-72 overflow-y-auto border-t border-border/60 px-3 py-2.5">
-          {viewMode === "preview" ? (
-            <div className="text-xs leading-relaxed text-foreground">
-              <Markdown content={prompt} />
-            </div>
-          ) : (
-            <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-muted-foreground">
-              {prompt}
-            </pre>
+    <TimelineRow
+      icon="FileText"
+      title="Task prompt"
+      open={open}
+      onOpenChange={onToggleOpen}
+      trailing={
+        <span className="flex shrink-0 items-center gap-2 text-xs text-subtle-foreground">
+          {open && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setViewMode((m) => (m === "preview" ? "raw" : "preview"))
+                }
+                title={
+                  viewMode === "preview"
+                    ? "Show raw prompt text"
+                    : "Show rendered Markdown"
+                }
+                className="hover:text-foreground"
+              >
+                {viewMode === "preview" ? "Raw" : "MD"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyPrompt()}
+                title="Copy task prompt"
+                aria-label="Copy task prompt"
+                className="hover:text-foreground"
+              >
+                <BbIcon name="Copy" className="size-3" />
+              </button>
+            </>
           )}
-        </div>
-      )}
-    </div>
+          <button
+            type="button"
+            onClick={handleOpenTab}
+            title="Open Task prompt in new tab"
+            aria-label="Open Task prompt in new tab"
+            className="inline-flex items-center gap-1 hover:text-foreground"
+          >
+            <span>.md</span>
+            <BbIcon name="ArrowUpRight" className="size-3" />
+          </button>
+        </span>
+      }
+    >
+      <div className="ms-1.5 max-h-80 overflow-y-auto border-l border-border-seam pl-3 text-sm text-muted-foreground">
+        {viewMode === "preview" ? (
+          <Markdown content={prompt} />
+        ) : (
+          <pre className="font-mono text-xs whitespace-pre-wrap break-words">
+            {prompt}
+          </pre>
+        )}
+      </div>
+    </TimelineRow>
   );
 }
 

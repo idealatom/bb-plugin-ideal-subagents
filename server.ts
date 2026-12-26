@@ -7,8 +7,10 @@ import {
 } from "./contract.js";
 import {
   extractProviderThreadId,
+  isSubagentEvent,
   reduceBbEventsToSubagents,
   type RawBbThreadEvent,
+  type ReducedBbEvents,
 } from "./src/adapters/bb-events.js";
 import {
   LIMITS,
@@ -19,7 +21,6 @@ import {
 } from "./src/types.js";
 
 const EVENT_PAGE_LIMIT = 100;
-const MAX_EVENT_PAGES = 100;
 const MAX_CACHED_THREADS = 64;
 const MAX_CACHED_EVENTS_PER_THREAD = 10_000;
 const SERVER_VIEWER_LEASE_MS = 95_000;
@@ -40,8 +41,13 @@ const RELEVANT_EVENT_TYPES = [
 
 interface ThreadEventCacheEntry {
   lastSeq: number;
+  /** Only the events that can affect a subagent. */
   events: RawBbThreadEvent[];
   providerThreadId: string | null;
+  /** The thread advanced since the last read. */
+  stale: boolean;
+  /** Reduction of `events`, dropped when they change. */
+  reduced: ReducedBbEvents | null;
 }
 
 interface WatchedThreadRecord {
@@ -123,7 +129,8 @@ function mergeSummaries(
     byId.set(item.id, item);
   }
   for (const item of hostSummaries) {
-    byId.set(item.id, item);
+    const callIds = byId.get(item.id)?.callIds;
+    byId.set(item.id, callIds ? { ...item, callIds } : item);
   }
   const sorted = sortSubagents(Array.from(byId.values()));
   const capped = capList(sorted, LIMITS.maxTopLevel, false);
@@ -246,18 +253,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** Reads the thread's new events, or answers from cache when it has none. */
   async function loadThreadEvents(threadId: string): Promise<ThreadEventCacheEntry> {
-    const existingInflight = inflightEventLoads.get(threadId);
-    if (existingInflight) return existingInflight;
-
-    const run = (async (): Promise<ThreadEventCacheEntry> => {
-      let entry = eventCache.get(threadId);
-      if (!entry) {
-        entry = { lastSeq: 0, events: [], providerThreadId: null };
+    for (;;) {
+      const inflight = inflightEventLoads.get(threadId);
+      const entry = inflight ? await inflight : eventCache.get(threadId);
+      if (entry && !entry.stale) {
+        touchEventCache(threadId, entry);
+        return entry;
       }
-      touchEventCache(threadId, entry);
+      if (!inflightEventLoads.has(threadId)) return readNewEvents(threadId);
+    }
+  }
 
-      for (let page = 0; page < MAX_EVENT_PAGES; page++) {
+  function readNewEvents(threadId: string): Promise<ThreadEventCacheEntry> {
+    const run = (async (): Promise<ThreadEventCacheEntry> => {
+      const entry: ThreadEventCacheEntry = eventCache.get(threadId) ?? {
+        lastSeq: 0,
+        events: [],
+        providerThreadId: null,
+        stale: true,
+        reduced: null,
+      };
+      touchEventCache(threadId, entry);
+      entry.stale = false;
+
+      for (;;) {
         const raw = await bb.sdk.threads.events.list({
           threadId,
           ...(entry.lastSeq > 0 ? { afterSeq: String(entry.lastSeq) } : {}),
@@ -265,14 +286,17 @@ export default async function plugin(bb: BbPluginApi) {
           order: "asc",
           types: RELEVANT_EVENT_TYPES,
         });
-        const rows = normalizeEventRows(raw);
+        const rows = normalizeEventRows(raw).filter(
+          (row) => row.sequence > entry.lastSeq,
+        );
         if (rows.length === 0) break;
 
-        for (const row of rows) {
-          if (row.sequence > entry.lastSeq) {
-            entry.lastSeq = row.sequence;
-            entry.events.push(row);
-          }
+        entry.lastSeq = rows[rows.length - 1]!.sequence;
+        entry.providerThreadId ??= extractProviderThreadId(rows);
+        const relevant = rows.filter(isSubagentEvent);
+        if (relevant.length > 0) {
+          entry.events.push(...relevant);
+          entry.reduced = null;
         }
         if (entry.events.length > MAX_CACHED_EVENTS_PER_THREAD) {
           entry.events = entry.events.slice(-MAX_CACHED_EVENTS_PER_THREAD);
@@ -280,20 +304,22 @@ export default async function plugin(bb: BbPluginApi) {
         if (rows.length < EVENT_PAGE_LIMIT) break;
       }
 
-      if (entry.providerThreadId === null) {
-        entry.providerThreadId = extractProviderThreadId(entry.events);
-      }
       return entry;
     })();
 
-    inflightEventLoads.set(threadId, run);
-    try {
-      return await run;
-    } finally {
-      if (inflightEventLoads.get(threadId) === run) {
-        inflightEventLoads.delete(threadId);
-      }
-    }
+    const tracked = run
+      .catch((err: unknown) => {
+        const entry = eventCache.get(threadId);
+        if (entry) entry.stale = true;
+        throw err;
+      })
+      .finally(() => {
+        if (inflightEventLoads.get(threadId) === tracked) {
+          inflightEventLoads.delete(threadId);
+        }
+      });
+    inflightEventLoads.set(threadId, tracked);
+    return tracked;
   }
 
   async function resolveThreadContext(threadId: string): Promise<{
@@ -302,7 +328,7 @@ export default async function plugin(bb: BbPluginApi) {
     hostKind: HostProviderKind | null;
     providerThreadId: string | null;
     parentActive: boolean;
-    events: RawBbThreadEvent[];
+    bbReduced: ReducedBbEvents;
   }> {
     const thread = (await bb.sdk.threads.get({ threadId })) as {
       providerId?: string | null;
@@ -324,14 +350,14 @@ export default async function plugin(bb: BbPluginApi) {
       hostKind,
       providerThreadId: eventEntry.providerThreadId,
       parentActive,
-      events: eventEntry.events,
+      bbReduced: (eventEntry.reduced ??= reduceBbEventsToSubagents(eventEntry.events)),
     };
   }
 
   bb.rpc.register(serverRpcContract, {
     listSubagents: async ({ threadId }, ctx) => {
       const info = await resolveThreadContext(threadId);
-      const bbReduced = reduceBbEventsToSubagents(info.events);
+      const { bbReduced } = info;
 
       let hostSummaries: SubagentSummary[] = [];
       let hostTruncated = false;
@@ -368,7 +394,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     getSubagentDetail: async ({ threadId, subagentId }, ctx) => {
       const info = await resolveThreadContext(threadId);
-      const bbReduced = reduceBbEventsToSubagents(info.events);
+      const { bbReduced } = info;
 
       let hostDetail: SubagentDetail | null = null;
       let hostWarning: string | null = null;
@@ -463,13 +489,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   const notifyThreadChanged = (threadId: string) => {
     bb.rpc.experimental_invalidate([`subagents:${threadId}`]);
-    if (watchedThreads.has(threadId) || eventCache.has(threadId)) {
-      bb.realtime.publish("subagents-changed", { threadId });
-    }
   };
 
-  // Invalidate RPC queries and notify interested clients when BB thread events advance
+  // Invalidate RPC queries when BB thread events advance
   bb.events.on("experimental_thread.events", ({ thread }) => {
+    const cached = eventCache.get(thread.id);
+    if (cached) cached.stale = true;
     notifyThreadChanged(thread.id);
     // If this thread has an active host watch (e.g. agy or zcode just spawned a new subagent), refresh watch dirs (throttled)
     const watched = watchedThreads.get(thread.id);
