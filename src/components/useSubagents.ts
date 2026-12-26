@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
 import { serverRpcContract, type ServerRpcContract } from "../../contract.js";
 import type {
@@ -59,7 +59,8 @@ export function useSubagentDetail(
 
 let viewerSeq = 0;
 
-export function useThreadWatchLease(threadId: string, active: boolean): void {
+/** Asks for prompt updates of the thread's subagents while it is on screen. */
+export function useThreadWatchLease(threadId: string): void {
   const rpc = useRpc<ServerRpcContract>();
   const viewerIdRef = useRef<string | null>(null);
   if (viewerIdRef.current === null) {
@@ -68,7 +69,6 @@ export function useThreadWatchLease(threadId: string, active: boolean): void {
   }
 
   useEffect(() => {
-    if (!active || !threadId) return;
     const viewerId = viewerIdRef.current!;
     let cancelled = false;
     const renew = () => {
@@ -86,5 +86,16 @@ export function useThreadWatchLease(threadId: string, active: boolean): void {
         .call("setThreadWatch", { threadId, active: false, viewerId })
         .catch(() => undefined);
     };
-  }, [active, rpc, threadId]);
+  }, [rpc, threadId]);
+}
+
+/** The time, kept current every `intervalMs`, or left as it is without one. */
+export function useNow(intervalMs: number | null): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (intervalMs === null) return;
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
 }

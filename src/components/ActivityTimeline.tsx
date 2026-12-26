@@ -6,6 +6,7 @@ import {
 import { cn } from "./cn.js";
 import type { SubagentDetail, SubagentToolCall } from "../types.js";
 import { AgentMessage } from "./AgentMessage.js";
+import { Duration } from "./Duration.js";
 import { formatDuration } from "./format.js";
 
 /*
@@ -26,7 +27,6 @@ export function TimelineRow({
   icon,
   title,
   dim = false,
-  defaultOpen = false,
   open: controlledOpen,
   onOpenChange,
   trailing,
@@ -35,16 +35,15 @@ export function TimelineRow({
   icon?: string;
   title: ReactNode;
   dim?: boolean;
-  defaultOpen?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   /** Controls beside the header, outside its button. */
   trailing?: ReactNode;
-  /** Row body; without one the row does not expand. */
-  children?: ReactNode;
+  /** Row body; null for a row that does not expand. */
+  children: ReactNode;
 }) {
-  const [ownOpen, setOwnOpen] = useState(defaultOpen);
-  const expandable = children !== undefined && children !== null;
+  const [ownOpen, setOwnOpen] = useState(false);
+  const expandable = children !== null;
   const open = expandable && (controlledOpen ?? ownOpen);
   const summary = (
     <span
@@ -163,7 +162,7 @@ function ToolRow({ toolCall }: { toolCall: SubagentToolCall }) {
         </>
       }
     >
-      {(output || isCommand) && (
+      {!output && !isCommand ? null : (
         <div className="overflow-hidden rounded-lg border border-border bg-card px-4 py-3 font-mono text-xs leading-tight text-foreground">
           <div className="opacity-70">
             <div className="max-h-[288px] overflow-auto whitespace-pre-wrap break-words">
@@ -227,7 +226,9 @@ export function ActivityTimeline({
           <Shine active={running}>
             {running ? "Working" : duration ? "Worked for" : "Worked"}
           </Shine>{" "}
-          {duration && <span className="tabular-nums">{duration}</span>}
+          <span className="tabular-nums">
+            <Duration of={summary} />
+          </span>
         </span>
       }
       trailing={

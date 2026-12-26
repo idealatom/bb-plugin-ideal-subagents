@@ -32,7 +32,7 @@ export const SUBAGENTS_TAB_REF = {
   availability: "fixed" as const,
 };
 
-export interface TaskPromptTabParams {
+interface TaskPromptTabParams {
   [key: string]: JsonValue;
   subagentId: string;
   title: string;

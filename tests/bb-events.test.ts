@@ -1,48 +1,34 @@
 import { describe, expect, it } from "vitest";
-import {
-  SubagentReducer,
-  extractProviderThreadId,
-  type ThreadEvent,
-} from "../src/adapters/bb-events.js";
+import type { ThreadEvent } from "../src/adapters/bb-event-items.js";
+import { SubagentReducer } from "../src/adapters/bb-events.js";
 
 function reduceThreadEvents(events: readonly ThreadEvent[]) {
   const reducer = new SubagentReducer();
   for (const event of events) reducer.apply(event);
-  return reducer.snapshot();
+  return {
+    ...reducer.list(),
+    details: { get: (id: string) => reducer.detail(id) },
+  };
 }
 
+/** `parent` names the call an event belongs to: in its item, if it has one. */
 function ev(
   seq: number,
-  type: string,
-  data: Record<string, unknown>,
-  extra: Record<string, unknown> = {},
+  type: ThreadEvent["type"],
+  data: { item?: object } & Record<string, unknown>,
+  parent: { parentToolCallId?: string } = {},
 ): ThreadEvent {
   return {
     seq,
     type,
     createdAt: 1796000000000 + seq * 1000,
-    data: { ...data, ...extra },
-  };
+    data: data.item
+      ? { ...data, item: { ...data.item, ...parent } }
+      : { ...data, ...parent },
+  } as ThreadEvent;
 }
 
 describe("bb-events adapter", () => {
-  it("extracts providerThreadId from thread/identity first and falls back to any event", () => {
-    expect(
-      extractProviderThreadId([
-        ev(1, "item/started", { providerThreadId: "fallback-id" }),
-        ev(2, "thread/identity", { providerThreadId: "identity-id" }),
-      ]),
-    ).toBe("identity-id");
-
-    expect(
-      extractProviderThreadId([
-        ev(1, "item/started", { providerThreadId: "only-fallback" }),
-      ]),
-    ).toBe("only-fallback");
-
-    expect(extractProviderThreadId([])).toBeNull();
-  });
-
   it("reduces Claude Code delegation + child webFetch + merged child backgroundTask without duplicating", () => {
     const events: ThreadEvent[] = [
       ev(1, "item/started", {
@@ -349,7 +335,7 @@ describe("bb-events adapter", () => {
           description: "SDK Workflow",
           status: "pending",
           taskStatus: "running",
-          usage: { inputTokens: 1000, outputTokens: 200, durationMs: 5000 },
+          usage: { totalTokens: 1000, toolUses: 2, durationMs: 5000 },
           workflow: {
             agents: [
               {
@@ -359,7 +345,7 @@ describe("bb-events adapter", () => {
                 state: "done",
                 agentType: "research",
                 resultPreview: "Batch 0 OK",
-                tokens: { input: 500, output: 100 },
+                tokens: 600,
                 toolCalls: 3,
                 durationMs: 2500,
               },
@@ -382,7 +368,7 @@ describe("bb-events adapter", () => {
           description: "SDK Workflow",
           status: "completed",
           taskStatus: "killed",
-          usage: { inputTokens: 1500, outputTokens: 300, durationMs: 8000 },
+          usage: { totalTokens: 1500, toolUses: 3, durationMs: 8000 },
         },
       }),
       ev(3, "item/started", {
@@ -451,6 +437,7 @@ describe("bb-events adapter", () => {
     const batch0 = res.details.get("wf-sdk-1:agent:0")!;
     expect(batch0.summary.status).toBe("completed");
     expect(batch0.summary.toolCallCount).toBe(3);
+    expect(batch0.summary.tokens?.input).toBe(600);
     expect(batch0.finalOutput).toBe("Batch 0 OK");
 
     const wsSummary = res.summaries.find((s) => s.id === "ref-ws")!;
@@ -782,15 +769,10 @@ describe("bb-events adapter", () => {
 
   const childItem = (
     seq: number,
-    type: string,
+    type: ThreadEvent["type"],
     parentToolCallId: string | null,
-    item: Record<string, unknown>,
-  ): ThreadEvent => ({
-    seq,
-    type,
-    createdAt: 1_796_000_000_000 + seq * 1_000,
-    data: { item: { ...item, parentToolCallId } },
-  });
+    item: object,
+  ) => ev(seq, type, { item }, parentToolCallId ? { parentToolCallId } : {});
   const agentTask = (id: string, taskStatus: string, extra = {}) => ({
     type: "backgroundTask",
     id,
@@ -880,13 +862,49 @@ describe("bb-events adapter", () => {
     expect(summaries[0]!.status).toBe("running");
   });
 
-  it("ignores the thread's own activity and reads on after a snapshot", () => {
+  const command = (seq: number, id: string, output?: string) =>
+    childItem(seq, output ? "item/completed" : "item/started", "del-1", {
+      type: "commandExecution",
+      id,
+      command: `run ${id}`,
+      status: output ? "completed" : "pending",
+      aggregatedOutput: output,
+    });
+
+  it("ignores the thread's own activity and reads on after it was asked", () => {
     const reducer = new SubagentReducer();
     reducer.apply(
-      childItem(1, "item/completed", null, { type: "commandExecution", id: "own" }),
+      childItem(1, "item/completed", null, {
+        type: "commandExecution",
+        id: "own",
+        command: "ls",
+        status: "completed",
+      }),
     );
-    expect(reducer.snapshot().summaries).toEqual([]);
+    expect(reducer.list().summaries).toEqual([]);
     for (const event of launch) reducer.apply(event);
-    expect(reducer.snapshot()).toEqual(reduceThreadEvents(launch));
+    expect(reducer.list().summaries).toEqual(reduceThreadEvents(launch).summaries);
+  });
+
+  it("gives out details that later events leave as they were", () => {
+    const reducer = new SubagentReducer();
+    for (const event of [...launch, command(4, "cmd-1")]) reducer.apply(event);
+    const before = reducer.detail("agent-1")!;
+    reducer.apply(command(5, "cmd-1", "done"));
+    expect(before.steps[0]).toMatchObject({
+      status: "running",
+      toolCalls: [{ status: "running", outputPreview: null }],
+    });
+    expect(reducer.detail("agent-1")!.steps[0]!.status).toBe("completed");
+  });
+
+  it("keeps the latest steps of a long run and counts them all", () => {
+    const reducer = new SubagentReducer();
+    for (const event of launch) reducer.apply(event);
+    for (let n = 1; n <= 250; n++) reducer.apply(command(n + 10, `cmd-${n}`, "ok"));
+    const { steps, summary, truncated } = reducer.detail("agent-1")!;
+    expect(summary).toMatchObject({ stepCount: 250, toolCallCount: 250 });
+    expect([steps.length, steps[0]!.index, steps.at(-1)!.index]).toEqual([200, 51, 250]);
+    expect(truncated).toBe(true);
   });
 });

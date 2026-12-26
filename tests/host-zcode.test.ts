@@ -146,7 +146,7 @@ describe("host-zcode adapter", () => {
     expect(childDetail!.summary.subagentType).toBe("scanner");
   });
 
-  it("marks stale running agent as completed when parent thread is inactive", async () => {
+  it("does not claim to know how an agent ended that went quiet without a word", async () => {
     const home = makeHome();
     const threadId = "bb-native-stale";
     const agentDir = join(home, "cli", "agents", threadId, "agent_stale1");
@@ -172,8 +172,8 @@ describe("host-zcode adapter", () => {
       parentThreadActive: false,
     });
     expect(list.summaries).toHaveLength(1);
-    expect(list.summaries[0]!.status).toBe("completed");
-    expect(list.summaries[0]!.finishedAt).toBe("2026-12-05T09:01:00.000Z");
+    expect(list.summaries[0]!.status).toBe("unknown");
+    expect(list.summaries[0]!.finishedAt).toBeNull();
   });
 
   it("blocks symlink escape for agent directory and outputFile", async () => {

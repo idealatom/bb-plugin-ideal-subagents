@@ -72,6 +72,7 @@ describe("host.ts entry", () => {
     const harness = experimental_createHostEntryHarness(hostEntry);
     try {
       const list = await harness.experimental_call("listHostSubagents", {
+        threadId: "thr_list",
         providerKind: "agy",
         providerThreadId: parentId,
       });
@@ -229,6 +230,57 @@ describe("host.ts entry", () => {
     }
   });
 
+  it("follows a watched thread's new subagents into their folders", async () => {
+    const appData = makeBrainRoot();
+    process.env["AGY_APP_DATA_DIR"] = appData;
+    const logsOf = (id: string) =>
+      join(appData, "brain", id, ".system_generated", "logs");
+    const parentId = "3c184c7f-cb43-4025-a9f7-a466b7febe12";
+    const subId = "f7cb57f3-1a95-401c-bc84-0b612b08fc94";
+    mkdirSync(logsOf(parentId), { recursive: true });
+    writeFileSync(join(logsOf(parentId), "transcript.jsonl"), "", "utf8");
+
+    const watched = new Set<string>();
+    const harness = experimental_createHostEntryHarness(hostEntry, {
+      experimental_watch: async ({ rootPath }) => {
+        watched.add(rootPath);
+        return { dispose: async () => void watched.delete(rootPath) };
+      },
+    });
+    const thread = {
+      threadId: "thr_follow",
+      providerKind: "agy" as const,
+      providerThreadId: parentId,
+    };
+    try {
+      await harness.experimental_call("listHostSubagents", thread);
+      expect([...watched]).toEqual([]);
+      await harness.experimental_call("watchHostThread", thread);
+      expect(watched).toContain(logsOf(parentId));
+      expect(watched).not.toContain(logsOf(subId));
+
+      mkdirSync(logsOf(subId), { recursive: true });
+      writeFileSync(
+        join(logsOf(parentId), "transcript.jsonl"),
+        [
+          {
+            type: "PLANNER_RESPONSE",
+            tool_calls: [{ name: "invoke_subagent", args: { Role: "Reviewer" } }],
+          },
+          { type: "GENERIC", content: JSON.stringify({ conversationId: subId }) },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n"),
+        "utf8",
+      );
+      await harness.experimental_call("listHostSubagents", thread);
+      expect(watched).toContain(logsOf(parentId));
+      expect(watched).toContain(logsOf(subId));
+    } finally {
+      await harness.experimental_dispose();
+    }
+  });
+
   it("dispatches zcode list/detail and filters cross-thread noise when watching parent agents dir", async () => {
     const zcodeHome = makeBrainRoot();
     process.env["ZCODE_HOME"] = zcodeHome;
@@ -289,6 +341,7 @@ describe("host.ts entry", () => {
       writeFileSync(join(agentDir, "task.output"), "Task fallback output", "utf8");
 
       const list = await harness.experimental_call("listHostSubagents", {
+        threadId: "thr_list",
         providerKind: "zcode",
         providerThreadId: "bb-native-z-target",
       });

@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import {
   experimental_Icon as BbIcon,
   experimental_InfoList as InfoList,
@@ -18,11 +17,12 @@ import {
   formatTokensSummary,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
-import { useSubagentsList } from "./useSubagents.js";
+import { useNow, useSubagentsList } from "./useSubagents.js";
 
 // bb types the label as a string but draws it as plain content of the button
-// that folds the section, which is the only place for an icon and an arrow.
-const HEADING = (
+// that folds the section, which is the only place for an icon and an arrow. The
+// card also names its section after the label, and gets the text alone.
+const HEADING: string = Object.create(
   <span className="inline-flex items-center gap-1.5 align-top">
     <BbIcon name="Bot" className="size-3.5 shrink-0" aria-hidden />
     Subagents
@@ -31,17 +31,9 @@ const HEADING = (
       className="size-3 shrink-0 transition-[rotate] duration-200 ease-out [[aria-expanded=true]_&]:rotate-90"
       aria-hidden
     />
-  </span>
-) as unknown as string;
-
-function useNow(intervalMs: number): number {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(timer);
-  }, [intervalMs]);
-  return now;
-}
+  </span>,
+  { toString: { value: () => "Subagents" } },
+);
 
 /** What a running agent is doing, or how much a finished one did. */
 function describeWork(item: SubagentSummary): string {

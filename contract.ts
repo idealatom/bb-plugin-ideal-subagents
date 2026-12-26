@@ -10,7 +10,7 @@ import {
   subagentsListResultSchema,
 } from "./src/types.js";
 
-export const hostProviderKindSchema = z.enum([
+const hostProviderKindSchema = z.enum([
   "agy",
   "opencode",
   "kimi-code",
@@ -18,7 +18,7 @@ export const hostProviderKindSchema = z.enum([
 ]);
 export type HostProviderKind = z.infer<typeof hostProviderKindSchema>;
 
-export const hostListOutputSchema = z
+const hostListOutputSchema = z
   .object({
     summaries: z.array(subagentSummarySchema),
     truncated: z.boolean(),
@@ -26,7 +26,7 @@ export const hostListOutputSchema = z
   })
   .strict();
 
-export const hostDetailOutputSchema = z
+const hostDetailOutputSchema = z
   .object({
     detail: subagentDetailSchema.nullable(),
     warning: z.string().nullable(),
@@ -37,6 +37,7 @@ export const hostContract = defineRpcContract({
   listHostSubagents: {
     input: z
       .object({
+        threadId: z.string().min(1),
         providerKind: hostProviderKindSchema,
         providerThreadId: z.string().min(1),
         parentThreadActive: z.boolean().optional(),
@@ -101,10 +102,7 @@ export const serverRpcContract = defineRpcContract({
       })
       .strict(),
     output: subagentDetailResultSchema,
-    tags: ({ threadId, subagentId }) => [
-      `subagents:${threadId}`,
-      `subagent:${threadId}:${subagentId}`,
-    ],
+    tags: ({ threadId }) => [`subagents:${threadId}`],
   },
   setThreadWatch: {
     input: z
@@ -118,5 +116,4 @@ export const serverRpcContract = defineRpcContract({
   },
 });
 
-export type HostContract = typeof hostContract;
 export type ServerRpcContract = typeof serverRpcContract;

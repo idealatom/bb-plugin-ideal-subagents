@@ -27,12 +27,12 @@ import {
   emptyList,
   isConfinedPath,
   parseRecord,
-  statusFromFileAge,
+  statusOfUnfinished,
   toIso,
   type HostListResult,
 } from "./shared.js";
 
-export interface ZcodeAdapterOptions {
+interface ZcodeAdapterOptions {
   homes?: string[];
   parentThreadActive?: boolean;
 }
@@ -236,7 +236,7 @@ function parseZcodeAgentDir(
 
   let status = mapZcodeStatus(meta.status);
   if (status === "running" && !parentThreadActive) {
-    status = statusFromFileAge(metaPath);
+    status = statusOfUnfinished(metaPath);
   }
 
   const startedAt = toIso(meta.createdAt);

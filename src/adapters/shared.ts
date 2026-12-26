@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
   capList,
@@ -110,8 +110,11 @@ export function isConfinedPath(
   { mayBeMissing = false } = {},
 ): boolean {
   const target = resolve(candidate);
+  // A link that leads nowhere is there all the same, and fails to resolve.
+  const isMissing = (path: string) =>
+    lstatSync(path, { throwIfNoEntry: false }) === undefined;
   let existing = target;
-  while (mayBeMissing && !existsSync(existing) && dirname(existing) !== existing) {
+  while (mayBeMissing && isMissing(existing) && dirname(existing) !== existing) {
     existing = dirname(existing);
   }
   try {
@@ -126,14 +129,12 @@ export function isConfinedPath(
 const QUIET_AFTER_MS = 120_000;
 
 /**
- * Status of an unfinished run whose thread is idle, judged by the file it
- * writes: nothing reports an agent that was interrupted.
+ * Status of a run that reported no end though its thread is idle: it runs on
+ * while its file grows, and once that is quiet nobody knows how it went.
  */
-export function statusFromFileAge(filePath: string): SubagentStatus {
-  try {
-    const age = Date.now() - statSync(filePath).mtimeMs;
-    return age > QUIET_AFTER_MS ? "completed" : "running";
-  } catch {
-    return "unknown";
-  }
+export function statusOfUnfinished(filePath: string): SubagentStatus {
+  const file = statSync(filePath, { throwIfNoEntry: false });
+  return file && Date.now() - file.mtimeMs < QUIET_AFTER_MS
+    ? "running"
+    : "unknown";
 }

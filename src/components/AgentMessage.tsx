@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, type RefObject } from "react";
 import { Markdown } from "@get-bb/plugin-sdk/app";
 
 interface MessageSelection {
@@ -40,6 +40,8 @@ function findSelectionReporter(threadId: string) {
 
 const withoutSpaces = (text: string) => text.replace(/\s+/gu, "");
 
+const MESSAGE = "[data-sidebar-swipe-selectable]";
+
 /** Dragging past the end of a message leaves the range ending outside it. */
 function isSelectionOf(container: HTMLElement, range: Range, text: string) {
   return (
@@ -51,7 +53,7 @@ function isSelectionOf(container: HTMLElement, range: Range, text: string) {
 
 function reportSelection(
   threadId: string,
-  container: HTMLElement,
+  container: HTMLElement | null,
   anchorPoint: MessageSelection["anchorPoint"],
 ): void {
   const selection = window.getSelection();
@@ -61,8 +63,39 @@ function reportSelection(
   const rect = Array.from(range.getClientRects()).find(
     ({ width, height }) => width > 0 || height > 0,
   );
-  if (!text || !rect || !isSelectionOf(container, range, text)) return;
-  findSelectionReporter(threadId)?.({ text, rect, anchorPoint });
+  const messages = container?.querySelectorAll<HTMLElement>(MESSAGE) ?? [];
+  const inMessage = Array.from(messages).some((message) =>
+    isSelectionOf(message, range, text),
+  );
+  if (text && rect && inMessage) {
+    findSelectionReporter(threadId)?.({ text, rect, anchorPoint });
+  }
+}
+
+/** Opens bb's selection menu for text selected in a message in `container`. */
+export function useSelectionActions(
+  threadId: string,
+  container: RefObject<HTMLElement | null>,
+): void {
+  useEffect(() => {
+    let settled: ReturnType<typeof setTimeout> | undefined;
+    // On the document: a drag may start or end beside the message, or over
+    // controls another plugin floats next to it.
+    const onPointerUp = (event: PointerEvent) => {
+      const anchorPoint = { x: event.clientX, y: event.clientY };
+      clearTimeout(settled);
+      // The browser settles the selection after pointerup.
+      settled = setTimeout(
+        () => reportSelection(threadId, container.current, anchorPoint),
+        0,
+      );
+    };
+    document.addEventListener("pointerup", onPointerUp, { capture: true });
+    return () => {
+      clearTimeout(settled);
+      document.removeEventListener("pointerup", onPointerUp, { capture: true });
+    };
+  }, [container, threadId]);
 }
 
 /**
@@ -78,28 +111,13 @@ export function AgentMessage({
   messageId: string;
   content: string;
 }) {
-  const container = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    // On the document: a drag may start or end beside the message, or over
-    // controls another plugin floats next to it.
-    const onPointerUp = (event: PointerEvent) => {
-      const anchorPoint = { x: event.clientX, y: event.clientY };
-      // The browser settles the selection after pointerup.
-      setTimeout(() => {
-        if (container.current) reportSelection(threadId, container.current, anchorPoint);
-      }, 0);
-    };
-    document.addEventListener("pointerup", onPointerUp, { capture: true });
-    return () =>
-      document.removeEventListener("pointerup", onPointerUp, { capture: true });
-  }, [threadId]);
   return (
     <div
       data-timeline-row-id={`${threadId}:assistant:${messageId}`}
       className="text-sm text-foreground"
     >
       <div data-message-column="assistant">
-        <div data-sidebar-swipe-selectable="true" ref={container}>
+        <div data-sidebar-swipe-selectable="true">
           <Markdown content={content} />
         </div>
       </div>

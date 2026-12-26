@@ -108,6 +108,15 @@ describe("server.ts orchestrator", () => {
           events: {
             list: async () => [
               {
+                id: "ev_0",
+                scope: { kind: "thread" },
+                threadId: "thr_2",
+                seq: 0,
+                type: "thread/identity",
+                createdAt: 1796000000000,
+                data: { providerThreadId: "agy-conv-offline" },
+              },
+              {
                 id: "ev_1",
                 scope: { kind: "thread" },
                 threadId: "thr_2",
@@ -399,6 +408,7 @@ describe("server.ts orchestrator", () => {
       expect(receivedInputs[0]).toEqual({
         method: "listHostSubagents",
         input: {
+          threadId: "thr_acp_agy",
           providerKind: "agy",
           providerThreadId: "acp-agy-conv-uuid-1",
           parentThreadActive: false,
@@ -509,6 +519,7 @@ describe("server.ts orchestrator", () => {
       expect(receivedInputs[0]).toEqual({
         method: "listHostSubagents",
         input: {
+          threadId: "thr_zcode",
           providerKind: "zcode",
           providerThreadId: "bb-native-zcode-1",
           parentThreadActive: true,
@@ -587,6 +598,69 @@ describe("server.ts orchestrator", () => {
       });
       expect(await count()).toBe(2);
       expect(reads).toEqual([undefined, 1]);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("gives everyone who waits the events that came while the thread was read", async () => {
+    const thread = makeThreadResponse({ id: "thr_race", providerId: "claude-code" });
+    const row = (seq: number) => ({
+      id: `ev_${seq}`,
+      scope: { kind: "thread" as const },
+      threadId: "thr_race",
+      seq,
+      type: "item/started" as const,
+      createdAt: 1796000000000 + seq,
+      data: {
+        item: {
+          type: "delegation",
+          id: `del-${seq}`,
+          childRef: `ref-${seq}`,
+          label: `Agent ${seq}`,
+          status: "pending",
+        },
+      },
+    });
+    let finishFirstRead: () => void = () => {};
+    let reads = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ideal-subagents",
+      sdk: {
+        threads: {
+          get: async () => thread,
+          events: {
+            list: async () => {
+              reads += 1;
+              if (reads > 1) return [row(2)];
+              await new Promise<void>((resolve) => {
+                finishFirstRead = resolve;
+              });
+              return [row(1)];
+            },
+          },
+        },
+      } as never,
+    });
+    await plugin(bb);
+    try {
+      const answers = [1, 2, 3].map(
+        () =>
+          harness.behavior.callRpc("listSubagents", {
+            threadId: "thr_race",
+          }) as Promise<{ subagents: unknown[] }>,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread,
+        sequence: 2,
+      });
+      finishFirstRead();
+      const counts = (await Promise.all(answers)).map(
+        ({ subagents }) => subagents.length,
+      );
+      expect(counts).toEqual([2, 2, 2]);
+      expect(reads).toBe(2);
     } finally {
       await harness.lifecycle.dispose();
     }

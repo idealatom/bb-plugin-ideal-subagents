@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
   experimental_defineHostEntry,
+  type ExperimentalHostRpcContext,
   type ExperimentalHostWatchSubscription,
 } from "@get-bb/plugin-sdk/host";
 import {
@@ -121,19 +122,88 @@ function foldersOf(paths: readonly string[]): string[] {
   return [...new Set(folders)].sort().slice(0, MAX_WATCHED_DIRS);
 }
 
+type HostContext = ExperimentalHostRpcContext<typeof hostSignals>;
+
+/** Points the thread's watch at the folders its subagents write to now. */
+async function watchFolders(
+  context: HostContext,
+  threadId: string,
+  request: number,
+  concerns: (path: string) => boolean,
+  watchPaths: readonly string[],
+): Promise<boolean> {
+  const dirs = foldersOf(watchPaths);
+  const current = watches.get(threadId);
+  if (current?.dirs.join("\0") === dirs.join("\0")) {
+    current.expiry.refresh();
+    return true;
+  }
+  const superseded = () =>
+    context.signal.aborted ||
+    context.lifecycle.signal.aborted ||
+    requests.get(threadId) !== request;
+  if (superseded()) return false;
+  await stopWatch(threadId);
+
+  const subscriptions: ExperimentalHostWatchSubscription[] = [];
+  for (const rootPath of dirs) {
+    if (superseded()) break;
+    try {
+      const subscription = await context.experimental_watch(
+        { rootPath, debounceMs: 300, maxWaitMs: 1500 },
+        async (event) => {
+          const relevant =
+            event.kind === "rescan-required" ||
+            (event.kind === "changed" &&
+              event.changes.some(({ path }) =>
+                concerns(resolve(rootPath, path)),
+              ));
+          if (!relevant) return;
+          // Fails only while the worker shuts down.
+          await context
+            .experimental_emitSignal("changed", { threadId })
+            .catch(() => undefined);
+        },
+      );
+      subscriptions.push(subscription);
+    } catch {
+      // The folder went away; the others still report.
+    }
+  }
+  if (superseded() || subscriptions.length === 0) {
+    await unsubscribe(subscriptions);
+    return false;
+  }
+
+  const expiry = setTimeout(() => void stopWatch(threadId), WATCH_TTL_MS);
+  expiry.unref();
+  watches.set(threadId, { dirs, subscriptions, expiry });
+  return true;
+}
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
   handlers: {
-    listHostSubagents: async ({
-      providerKind,
-      providerThreadId,
-      parentThreadActive,
-    }) => {
-      const { summaries, truncated, warning } = await ADAPTERS[
-        providerKind
-      ].list(providerThreadId, { parentThreadActive });
-      return { summaries, truncated, warning };
+    listHostSubagents: async (
+      { threadId, providerKind, providerThreadId, parentThreadActive },
+      context,
+    ) => {
+      const { list, concerns } = ADAPTERS[providerKind];
+      const { watchPaths, ...result } = await list(providerThreadId, {
+        parentThreadActive,
+      });
+      // A new subagent writes to a folder that is not watched yet.
+      if (watches.has(threadId)) {
+        await watchFolders(
+          context,
+          threadId,
+          nextRequest(threadId),
+          (path) => concerns?.(path, providerThreadId) ?? true,
+          watchPaths,
+        );
+      }
+      return result;
     },
 
     getHostSubagentDetail: async ({
@@ -150,62 +220,18 @@ export default experimental_defineHostEntry({
       { threadId, providerKind, providerThreadId },
       context,
     ) => {
+      const { list, concerns } = ADAPTERS[providerKind];
       const request = nextRequest(threadId);
-      const superseded = () =>
-        context.signal.aborted ||
-        context.lifecycle.signal.aborted ||
-        requests.get(threadId) !== request;
-
-      const adapter = ADAPTERS[providerKind];
-      const { watchPaths } = await adapter.list(providerThreadId, {});
-      if (superseded()) return { watching: false };
-
-      const dirs = foldersOf(watchPaths);
-      const current = watches.get(threadId);
-      if (current?.dirs.join("\0") === dirs.join("\0")) {
-        current.expiry.refresh();
-        return { watching: true };
-      }
-      await stopWatch(threadId);
-
-      const subscriptions: ExperimentalHostWatchSubscription[] = [];
-      for (const rootPath of dirs) {
-        if (superseded()) break;
-        try {
-          const subscription = await context.experimental_watch(
-            { rootPath, debounceMs: 300, maxWaitMs: 1500 },
-            async (event) => {
-              const relevant =
-                event.kind === "rescan-required" ||
-                (event.kind === "changed" &&
-                  event.changes.some(
-                    ({ path }) =>
-                      adapter.concerns?.(
-                        resolve(rootPath, path),
-                        providerThreadId,
-                      ) ?? true,
-                  ));
-              if (!relevant) return;
-              // Fails only while the worker shuts down.
-              await context
-                .experimental_emitSignal("changed", { threadId })
-                .catch(() => undefined);
-            },
-          );
-          subscriptions.push(subscription);
-        } catch {
-          // The folder went away; the others still report.
-        }
-      }
-      if (superseded() || subscriptions.length === 0) {
-        await unsubscribe(subscriptions);
-        return { watching: false };
-      }
-
-      const expiry = setTimeout(() => void stopWatch(threadId), WATCH_TTL_MS);
-      expiry.unref();
-      watches.set(threadId, { dirs, subscriptions, expiry });
-      return { watching: true };
+      const { watchPaths } = await list(providerThreadId, {});
+      return {
+        watching: await watchFolders(
+          context,
+          threadId,
+          request,
+          (path) => concerns?.(path, providerThreadId) ?? true,
+          watchPaths,
+        ),
+      };
     },
 
     unwatchHostThread: async ({ threadId }) => {

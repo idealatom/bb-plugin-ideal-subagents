@@ -1,92 +1,77 @@
-import { LIMITS, truncateChars, type SubagentStatus } from "../types.js";
-import { asRecord, asString, parseRecord } from "./shared.js";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { LIMITS, truncateChars } from "../types.js";
+import { asString } from "./shared.js";
 
-/** A thread item as it comes in an event; providers fill it differently. */
-export type EventItem = Record<string, unknown>;
+type ThreadEventsApi = BbPluginApi["sdk"]["threads"]["events"];
 
-const STATUS_BY_WORD: Record<string, SubagentStatus> = {
+/** A stored thread event as bb types it. */
+export type ThreadEvent = Awaited<ReturnType<ThreadEventsApi["list"]>>[number];
+export type EventItem = Extract<
+  ThreadEvent,
+  { type: "item/started" }
+>["data"]["item"];
+export type ItemOf<Type extends EventItem["type"]> = Extract<
+  EventItem,
+  { type: Type }
+>;
+type BackgroundTask = ItemOf<"backgroundTask">;
+export type WorkflowWorker = NonNullable<
+  BackgroundTask["workflow"]
+>["agents"][number];
+
+/** How far along bb's items, tasks and workflow workers say they are. */
+export const STATUS: Record<
+  | ItemOf<"delegation">["status"]
+  | BackgroundTask["taskStatus"]
+  | WorkflowWorker["state"],
+  "running" | "completed" | "failed"
+> = {
   pending: "running",
-  running: "running",
-  in_progress: "running",
-  inprogress: "running",
-  started: "running",
   queued: "running",
+  running: "running",
+  paused: "running",
   completed: "completed",
   done: "completed",
-  succeeded: "completed",
   skipped: "completed",
   failed: "failed",
-  error: "failed",
-  cancelled: "failed",
-  canceled: "failed",
-  aborted: "failed",
   interrupted: "failed",
   killed: "failed",
   stopped: "failed",
 };
 
-export function readStatus(raw: unknown): SubagentStatus {
-  return typeof raw === "string"
-    ? (STATUS_BY_WORD[raw.toLowerCase()] ?? "unknown")
-    : "unknown";
+/** What a provider's own tool works on, by the names tools give it. */
+function describeArguments(args: Record<string, unknown>): string {
+  const names = [
+    "path",
+    "Path",
+    "file_path",
+    "url",
+    "command",
+    "query",
+    "CommandLine",
+  ];
+  const name = names.find((key) => asString(args[key]) !== null);
+  return name ? String(args[name]) : JSON.stringify(args);
 }
 
-function firstString(
-  record: Record<string, unknown> | null,
-  keys: readonly string[],
-): string | null {
-  for (const key of keys) {
-    const value = asString(record?.[key]);
-    if (value !== null) return value;
-  }
-  return null;
-}
-
-export function readToolArguments(
-  item: EventItem,
-): Record<string, unknown> | null {
-  for (const raw of [item.arguments, item.input]) {
-    const args = typeof raw === "string" ? parseRecord(raw) : asRecord(raw);
-    if (args) return args;
-  }
-  return null;
-}
-
-function describeTool(item: EventItem): string | null {
+function describeTool(item: EventItem): string | undefined {
   switch (item.type) {
     case "commandExecution":
-      return firstString(item, ["command", "cmd"]);
+      return item.command;
     case "webFetch":
-      return asString(item.url);
+      return item.url;
     case "webSearch":
-    case "search": {
-      const queries = Array.isArray(item.queries)
-        ? item.queries.filter((query) => asString(query) !== null).join(", ")
-        : null;
-      return asString(item.query) ?? asString(queries) ?? asString(item.pattern);
-    }
+      return item.queries.join(", ");
+    case "search":
+      return item.query;
     case "fileRead":
-    case "fileChange": {
-      const [change] = Array.isArray(item.changes) ? item.changes : [];
-      return (
-        firstString(item, ["path", "filePath"]) ??
-        asString(asRecord(change)?.path)
-      );
-    }
+      return item.path;
+    case "fileChange":
+      return item.changes[0]?.path;
+    case "toolCall":
+      if (item.arguments) return describeArguments(item.arguments);
   }
-  const args = readToolArguments(item);
-  if (!args) return asString(asRecord(item.presentation)?.title);
-  return (
-    firstString(args, [
-      "path",
-      "Path",
-      "file_path",
-      "url",
-      "command",
-      "query",
-      "CommandLine",
-    ]) ?? JSON.stringify(args)
-  );
+  return item.type === "userMessage" ? undefined : item.presentation?.title;
 }
 
 /** One line on what a tool call works on: its command, path, query or URL. */
@@ -94,37 +79,32 @@ export function summarizeTool(item: EventItem): string {
   return truncateChars(describeTool(item) ?? "", LIMITS.maxToolSummaryChars);
 }
 
-function collectTexts(value: unknown): string[] {
-  const parts = Array.isArray(value) ? value : [value];
-  return parts
-    .map((part) => asString(part) ?? asString(asRecord(part)?.text))
-    .filter((text) => text !== null)
-    .map((text) => text.trim());
+export function readReasoning(item: ItemOf<"reasoning">): string {
+  return [...item.summary, ...item.content]
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
-export function readReasoning(item: EventItem): string | null {
-  const content = collectTexts(item.content);
-  const texts = [
-    ...collectTexts(item.summary),
-    ...(content.length > 0 ? content : collectTexts(item.text)),
-  ];
-  return texts.length > 0 ? texts.join("\n\n") : null;
+function printResult(result: unknown): string | null {
+  if (typeof result !== "object" || result === null) return asString(result);
+  const json = JSON.stringify(result);
+  return json === "{}" ? null : json;
 }
 
 export function readToolOutput(item: EventItem): string | null {
-  for (const value of [
-    item.aggregatedOutput,
-    item.resultText,
-    item.output,
-    item.result,
-    item.error,
-    item.summary,
-  ]) {
-    if (asString(value) !== null) return value as string;
-    if (typeof value === "object" && value !== null) {
-      const json = JSON.stringify(value);
-      if (json !== "{}") return json;
-    }
+  switch (item.type) {
+    case "commandExecution":
+      return asString(item.aggregatedOutput);
+    case "webFetch":
+    case "webSearch":
+      return asString(item.resultText);
+    case "toolCall":
+    case "imageGeneration":
+      return printResult(item.result) ?? asString(item.error);
+    case "fileChange":
+      return asString(item.error);
+    default:
+      return null;
   }
-  return null;
 }

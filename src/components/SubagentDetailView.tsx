@@ -7,12 +7,12 @@ import {
 import type { SubagentDetail, SubagentSummary } from "../types.js";
 import { ActivityTimeline, TimelineRow } from "./ActivityTimeline.js";
 import { AgentMessage } from "./AgentMessage.js";
+import { Duration } from "./Duration.js";
 import {
   TASK_PROMPT_TAB_REF,
   copyWithToast,
   formatCompactCount,
   formatCount,
-  formatDuration,
   formatSourceLabel,
   formatStatusLabel,
 } from "./format.js";
@@ -38,7 +38,7 @@ function Header({ detail }: { detail: SubagentDetail }) {
     summary.model,
     formatCount(summary.stepCount, "step"),
     summary.toolCallCount > 0 && formatCount(summary.toolCallCount, "tool"),
-    formatDuration(summary.durationMs, summary.startedAt, summary.status),
+    <Duration of={summary} />,
     tokenCounts.join(" · "),
     detail.truncated && "(truncated)",
   ].filter(Boolean);

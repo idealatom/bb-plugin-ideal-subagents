@@ -1,24 +1,21 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   experimental_Icon as BbIcon,
   experimental_useFixedTabTarget,
   experimental_useTabVisible,
 } from "@get-bb/plugin-sdk/app";
 import type { SubagentSummary } from "../types.js";
+import { useSelectionActions } from "./AgentMessage.js";
 import { cn } from "./cn.js";
+import { Duration } from "./Duration.js";
 import {
   SUBAGENTS_TAB_REF,
-  formatDuration,
   validateSubagentTabTarget,
   type SubagentTabTarget,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
 import { SubagentDetailView } from "./SubagentDetailView.js";
-import {
-  useSubagentDetail,
-  useSubagentsList,
-  useThreadWatchLease,
-} from "./useSubagents.js";
+import { useSubagentDetail, useSubagentsList } from "./useSubagents.js";
 
 const TARGETED_TAB_REF = {
   ...SUBAGENTS_TAB_REF,
@@ -42,7 +39,6 @@ function SwitcherPill({
   selected: boolean;
   onSelect: () => void;
 }) {
-  const duration = formatDuration(item.durationMs, item.startedAt, item.status);
   return (
     <button
       type="button"
@@ -61,9 +57,9 @@ function SwitcherPill({
           {item.childCount}
         </span>
       )}
-      {duration && (
-        <span className="text-[10px] text-muted-foreground">{duration}</span>
-      )}
+      <span className="text-[10px] text-muted-foreground">
+        <Duration of={item} />
+      </span>
     </button>
   );
 }
@@ -76,31 +72,26 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
   const isTabVisible = experimental_useTabVisible();
   const tabTarget =
     experimental_useFixedTabTarget<SubagentTabTarget>(TARGETED_TAB_REF);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  /** Nested agents opened one from another, below the selected one. */
-  const [nested, setNested] = useState<SubagentSummary[]>([]);
+  /** The chosen agent, then each one opened from the one before it. */
+  const [trail, setTrail] = useState<{ id: string; title: string }[]>([]);
+  const content = useRef<HTMLDivElement>(null);
+  useSelectionActions(threadId, content);
 
-  useThreadWatchLease(threadId, isTabVisible);
   const list = useSubagentsList(threadId);
   const subagents = list.data?.subagents ?? [];
+  const [chosen = subagents[0], ...nested] = trail;
   // A click in the thread names the launching call rather than the agent.
-  const selected =
-    subagents.find(
-      (item) =>
-        item.id === selectedId || item.callIds?.includes(selectedId ?? ""),
-    ) ?? subagents[0];
-  const shown = nested.at(-1) ?? selected;
-  const parent = nested.length > 0 ? (nested.at(-2) ?? selected) : undefined;
+  const selected = subagents.find(
+    ({ id, callIds }) =>
+      id === chosen?.id || callIds?.includes(chosen?.id ?? ""),
+  );
+  const shown = nested.at(-1) ?? selected ?? chosen;
+  const parent = trail.at(-2);
   const { data, isLoading, error, refetch } = useSubagentDetail(
     threadId,
     shown?.id ?? null,
     isTabVisible,
   );
-
-  const select = (id: string) => {
-    setSelectedId(id);
-    setNested([]);
-  };
   const refresh = () => {
     list.refetch();
     refetch();
@@ -109,7 +100,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
   const targetId = tabTarget?.target?.subagentId;
   useEffect(() => {
     if (!targetId) return;
-    select(targetId);
+    setTrail([{ id: targetId, title: "" }]);
     tabTarget.clear();
   }, [tabTarget?.sequence, targetId]);
 
@@ -149,7 +140,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
             key={item.id}
             item={item}
             selected={item === selected}
-            onSelect={() => select(item.id)}
+            onSelect={() => setTrail([item])}
           />
         ))}
         <button
@@ -180,7 +171,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
         <div className="flex items-center gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-xs">
           <button
             type="button"
-            onClick={() => setNested(nested.slice(0, -1))}
+            onClick={() => setTrail(trail.slice(0, -1))}
             aria-label={`Back to ${parent.title}`}
             className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
           >
@@ -192,7 +183,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
         </div>
       )}
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-3">
+      <div ref={content} className="flex-1 space-y-4 overflow-y-auto p-3">
         {error && (
           <div className="flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
             <span>{error}</span>
@@ -210,12 +201,19 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
             Loading subagent details…
           </div>
         )}
+        {detail === null && (
+          <div className="py-8 text-center text-xs text-muted-foreground">
+            Nothing is known about this subagent yet.
+          </div>
+        )}
         {detail && (
           <SubagentDetailView
             key={detail.summary.id}
             threadId={threadId}
             detail={detail}
-            onOpenChild={(child) => setNested([...nested, child])}
+            onOpenChild={(child) =>
+              setTrail([...trail.slice(0, -1), detail.summary, child])
+            }
           />
         )}
       </div>

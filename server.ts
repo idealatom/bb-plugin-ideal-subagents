@@ -5,11 +5,7 @@ import {
   serverRpcContract,
   type HostProviderKind,
 } from "./contract.js";
-import {
-  SubagentReducer,
-  extractProviderThreadId,
-  type ReducedThreadEvents,
-} from "./src/adapters/bb-events.js";
+import { SubagentReducer } from "./src/adapters/bb-events.js";
 import {
   LIMITS,
   capList,
@@ -21,7 +17,6 @@ const EVENT_PAGE_LIMIT = 100;
 const MAX_CACHED_THREADS = 64;
 /** Longer than the pause between a viewer's renewals (useSubagents.ts). */
 const VIEWER_LEASE_MS = 95_000;
-const WATCH_REFRESH_MIN_INTERVAL_MS = 1_500;
 
 const RELEVANT_EVENT_TYPES = [
   "thread/identity",
@@ -53,8 +48,6 @@ const HOST_KIND_BY_PROVIDER: Record<string, HostProviderKind> = {
 interface ThreadEvents {
   lastSeq: number;
   reducer: SubagentReducer;
-  /** What the reducer holds, dropped when it reads on. */
-  reduced: ReducedThreadEvents | null;
   providerThreadId: string | null;
   /** The thread advanced since the last read. */
   stale: boolean;
@@ -73,7 +66,6 @@ interface ThreadWatch {
   viewers: Map<string, ReturnType<typeof setTimeout>>;
   /** What the host watches, once it was asked to. */
   target: { hostId: string; source: HostSource } | null;
-  refreshedAt: number;
 }
 
 /** A host that read the files knows more about an agent than bb's events. */
@@ -122,7 +114,6 @@ export default async function plugin(bb: BbPluginApi) {
     const events: ThreadEvents = eventsByThread.get(threadId) ?? {
       lastSeq: 0,
       reducer: new SubagentReducer(),
-      reduced: null,
       providerThreadId: null,
       stale: true,
       reading: null,
@@ -152,10 +143,13 @@ export default async function plugin(bb: BbPluginApi) {
         });
         const last = rows.at(-1);
         if (!last) return;
-        for (const row of rows) events.reducer.apply(row);
-        events.reduced = null;
+        for (const row of rows) {
+          events.reducer.apply(row);
+          if (row.type === "thread/identity") {
+            events.providerThreadId ??= row.data.providerThreadId;
+          }
+        }
         events.lastSeq = last.seq;
-        events.providerThreadId ??= extractProviderThreadId(rows);
         if (rows.length < EVENT_PAGE_LIMIT) return;
       }
     } catch (err) {
@@ -167,9 +161,9 @@ export default async function plugin(bb: BbPluginApi) {
   /** The thread's events as of this call, read once for all who ask at a time. */
   async function loadThreadEvents(threadId: string): Promise<ThreadEvents> {
     const events = cachedEvents(threadId);
-    // A read under way may have started before the event this call is about.
-    await events.reading;
-    if (events.stale) {
+    // The thread may advance while it is read; that takes another read, which
+    // everyone who waited for this one has to wait for too.
+    while (events.stale || events.reading) {
       events.reading ??= readNewEvents(threadId, events).finally(() => {
         events.reading = null;
       });
@@ -182,7 +176,7 @@ export default async function plugin(bb: BbPluginApi) {
     providerId: string;
     parentThreadActive: boolean;
     source: HostSource | null;
-    reduced: ReducedThreadEvents;
+    reducer: SubagentReducer;
   }> {
     const [thread, events] = await Promise.all([
       bb.sdk.threads.get({ threadId }),
@@ -198,7 +192,7 @@ export default async function plugin(bb: BbPluginApi) {
         providerKind && environmentId && providerThreadId
           ? { environmentId, providerKind, providerThreadId }
           : null,
-      reduced: (events.reduced ??= events.reducer.snapshot()),
+      reducer: events.reducer,
     };
   }
 
@@ -257,30 +251,31 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(serverRpcContract, {
     listSubagents: async ({ threadId }, ctx) => {
-      const { providerId, parentThreadActive, source, reduced } =
+      const { providerId, parentThreadActive, source, reducer } =
         await readThread(threadId);
       const { answer, hostWarning } = await askHost(
         source,
         ({ providerKind, providerThreadId }, hostId) =>
           hostClient.call(
             "listHostSubagents",
-            { providerKind, providerThreadId, parentThreadActive },
+            { threadId, providerKind, providerThreadId, parentThreadActive },
             { hostId, signal: ctx.experimental_signal },
           ),
       );
-      const merged = mergeSummaries(reduced.summaries, answer?.summaries ?? []);
+      const own = reducer.list();
+      const merged = mergeSummaries(own.summaries, answer?.summaries ?? []);
       return {
         threadId,
         providerId,
         subagents: merged.items,
         truncated:
-          reduced.truncated || merged.truncated || (answer?.truncated ?? false),
+          own.truncated || merged.truncated || (answer?.truncated ?? false),
         hostWarning,
       };
     },
 
     getSubagentDetail: async ({ threadId, subagentId }, ctx) => {
-      const { parentThreadActive, source, reduced } = await readThread(threadId);
+      const { parentThreadActive, source, reducer } = await readThread(threadId);
       const { answer, hostWarning } = await askHost(
         source,
         ({ providerKind, providerThreadId }, hostId) =>
@@ -292,7 +287,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return {
         threadId,
-        detail: answer?.detail ?? reduced.details.get(subagentId) ?? null,
+        detail: answer?.detail ?? reducer.detail(subagentId),
         hostWarning,
       };
     },
@@ -305,7 +300,6 @@ export default async function plugin(bb: BbPluginApi) {
       const watch: ThreadWatch = watches.get(threadId) ?? {
         viewers: new Map(),
         target: null,
-        refreshedAt: 0,
       };
       watches.set(threadId, watch);
       clearTimeout(watch.viewers.get(viewerId));
@@ -335,16 +329,6 @@ export default async function plugin(bb: BbPluginApi) {
     const events = eventsByThread.get(thread.id);
     if (events) events.stale = true;
     notifyThreadChanged(thread.id);
-
-    // A new subagent writes to a folder the host does not watch yet.
-    const watch = watches.get(thread.id);
-    if (
-      watch?.target &&
-      Date.now() - watch.refreshedAt >= WATCH_REFRESH_MIN_INTERVAL_MS
-    ) {
-      watch.refreshedAt = Date.now();
-      void startHostWatch(thread.id, watch.target);
-    }
   });
 
   const unsubscribeSignal = hostClient.experimental_onSignal(

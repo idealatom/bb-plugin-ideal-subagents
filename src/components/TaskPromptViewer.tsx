@@ -2,11 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Markdown,
   experimental_Icon as BbIcon,
+  experimental_saveFile,
   experimental_useAppPanel,
   type ExperimentalThreadTabProps,
   type JsonValue,
 } from "@get-bb/plugin-sdk/app";
-import { toast } from "sonner";
 import { cn } from "./cn.js";
 import {
   SUBAGENTS_TAB_REF,
@@ -29,22 +29,6 @@ export function makePromptFilename(
     .slice(0, 64);
   const suffix = section === "output" ? "output" : "prompt";
   return `${slug || "task"}-${suffix}.md`;
-}
-
-function downloadMarkdownFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  try {
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
 }
 
 export function TaskPromptSection({
@@ -167,15 +151,6 @@ export function TaskPromptTab({
     section === "output" ? (detail?.finalOutput ?? null) : (detail?.prompt ?? null);
   const label = section === "output" ? "final output" : "task prompt";
 
-  const handleDownloadContent = () => {
-    if (!content) return;
-    try {
-      downloadMarkdownFile(filename, content);
-    } catch {
-      toast.error("Failed to download Markdown file");
-    }
-  };
-
   const handleOpenSubagent = () => {
     if (!subagentId) return;
     panel.openTab({
@@ -251,7 +226,13 @@ export function TaskPromptTab({
 
               <button
                 type="button"
-                onClick={handleDownloadContent}
+                onClick={() => {
+                  const type = "text/markdown;charset=utf-8";
+                  void experimental_saveFile({
+                    fileName: filename,
+                    blob: new Blob([content], { type }),
+                  });
+                }}
                 title="Download .md"
                 aria-label="Download .md"
                 className="inline-flex items-center justify-center rounded-md border border-border p-1 text-muted-foreground hover:bg-accent hover:text-foreground"

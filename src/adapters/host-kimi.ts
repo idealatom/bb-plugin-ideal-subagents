@@ -18,11 +18,11 @@ import {
   emptyList,
   isConfinedPath,
   parseRecords,
-  statusFromFileAge,
+  statusOfUnfinished,
   type HostListResult,
 } from "./shared.js";
 
-export interface KimiAdapterOptions {
+interface KimiAdapterOptions {
   homes?: string[];
   parentThreadActive?: boolean;
 }
@@ -153,7 +153,7 @@ function readSubagent(
     ? "completed"
     : parentThreadActive
       ? "running"
-      : statusFromFileAge(filePath);
+      : statusOfUnfinished(filePath);
   const finishedAt = status === "completed" ? lastAt : null;
 
   return {

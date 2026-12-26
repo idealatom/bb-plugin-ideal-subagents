@@ -28,7 +28,7 @@ import {
   type HostListResult,
 } from "./shared.js";
 
-export interface OpenCodeAdapterOptions {
+interface OpenCodeAdapterOptions {
   dbPath?: string;
 }
 
@@ -155,12 +155,10 @@ function countParts(
   const steps = partCols.has("message_id")
     ? "COUNT(DISTINCT message_id)"
     : "COUNT(*)";
-  const tools = partCols.has("type")
-    ? "SUM(CASE WHEN type = 'tool' THEN 1 ELSE 0 END)"
-    : "0";
+  const type = partCols.has("type") ? "type" : "json_extract(data, '$.type')";
   const row = db
     .prepare(
-      `SELECT ${steps} AS steps, ${tools} AS tools FROM ${partTable} WHERE session_id = ?`,
+      `SELECT ${steps} AS steps, COUNT(CASE WHEN ${type} = 'tool' THEN 1 END) AS tools FROM ${partTable} WHERE session_id = ?`,
     )
     .get(sessionId);
   return {
@@ -309,10 +307,8 @@ function summarizeSession(
   store: SessionStore,
   row: SessionRow,
   parentId: string | null,
-  depth: number,
-  ancestors: readonly string[],
+  children: readonly SessionRow[],
 ): SubagentSummary {
-  const children = selectChildren(store, row.id, depth, ancestors);
   const status = sessionStatus(row);
   const startedAt = readTime(row.time_created);
   const finishedAt = status === "completed" ? readTime(row.time_updated) : null;
@@ -377,12 +373,12 @@ function readDetail(
 
   const [, parentId, ...rest] = path;
   const depth = path.length - 1;
+  const children = selectChildren(store, row.id, depth, path);
   const summary = summarizeSession(
     store,
     row,
     rest.length > 0 ? parentId! : null,
-    depth,
-    path,
+    children,
   );
   const clip = new Clipper();
   const { steps, finalOutput, latestActivity } = readSteps(
@@ -397,15 +393,24 @@ function readDetail(
       LIMITS.maxActivityChars,
     );
   }
-  const children = selectChildren(store, row.id, depth, path).map((child) =>
-    summarizeSession(store, child, row.id, depth + 1, path),
-  );
   return {
     summary,
     prompt: null,
     finalOutput,
     steps: clip.list(steps, LIMITS.maxSteps, true),
-    children: clip.list(sortChildSubagents(children), LIMITS.maxChildren),
+    children: clip.list(
+      sortChildSubagents(
+        children.map((child) =>
+          summarizeSession(
+            store,
+            child,
+            row.id,
+            selectChildren(store, child.id, depth + 1, path),
+          ),
+        ),
+      ),
+      LIMITS.maxChildren,
+    ),
     truncated: clip.truncated,
   };
 }
@@ -417,7 +422,12 @@ export async function listOpenCodeSubagents(
   if (!dbPath || !existsSync(dbPath)) return emptyList();
   const { value, warning } = readStore(dbPath, (store) =>
     selectChildren(store, providerThreadId, 0, []).map((row) =>
-      summarizeSession(store, row, null, 1, [providerThreadId]),
+      summarizeSession(
+        store,
+        row,
+        null,
+        selectChildren(store, row.id, 1, [providerThreadId]),
+      ),
     ),
   );
   const capped = capList(sortSubagents(value ?? []), LIMITS.maxTopLevel);

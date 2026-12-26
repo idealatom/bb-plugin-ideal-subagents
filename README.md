@@ -40,8 +40,8 @@ Settings → Installed plugins → Ideal Subagents, or `bb plugin config ideal-s
 
 bb has no public API for these three, so an update of bb may break them without affecting the rest:
 
-- Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`TimelineClicks.tsx`).
-- The selection menu is opened through a callback read from React's data on the thread's newest message (`AgentMessage.tsx`).
+- Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`VisibleThread.tsx`).
+- The selection menu is opened through a callback read from React's data on the thread's newest message (`AgentMessage.tsx`). Actions that take the selected text get the agent's; those that act on a message as a whole, like "Reply in side chat" and "Trace this turn", get that newest message of the thread instead.
 - The icon and the arrow in the section heading are passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
 
 ## Install

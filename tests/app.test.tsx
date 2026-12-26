@@ -1,13 +1,23 @@
 // @vitest-environment jsdom
-import type React from "react";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import React from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type {
   SubagentDetailResult,
   SubagentsListResult,
 } from "../src/types.js";
-import { AgentMessage } from "../src/components/AgentMessage.js";
+import {
+  AgentMessage,
+  useSelectionActions,
+} from "../src/components/AgentMessage.js";
+import { Duration } from "../src/components/Duration.js";
 import { formatDuration } from "../src/components/format.js";
 import { makePromptFilename } from "../src/components/TaskPromptViewer.js";
 
@@ -278,10 +288,17 @@ describe("app.tsx frontend slots", () => {
       </>,
     );
     const slot = renderSlot(
-      app.threadHeaderRows.find((s) => s.id === "timeline-clicks")!,
+      app.threadHeaderRows.find((s) => s.id === "visible-thread")!,
       { threadId: "thr_1", projectId: "proj_1", environment: null },
-      { experimental_panel: { openTab } },
+      {
+        experimental_panel: { openTab },
+        rpc: { setThreadWatch: () => ({ ok: true }) },
+      },
     );
+    // Whatever lists the agents, the thread's files are watched while it shows.
+    expect(slot.inspection.rpcCalls).toMatchObject([
+      { method: "setThreadWatch", input: { threadId: "thr_1", active: true } },
+    ]);
 
     fireEvent.click(rows.getByText("thr_1:delegation:call-1"));
     expect(openTab).toHaveBeenCalledWith(
@@ -331,11 +348,69 @@ describe("app.tsx frontend slots", () => {
     tab.lifecycle.unmount();
   });
 
+  it("opens exactly the agent it is told to, listed or not", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tabSlot = app.tabs.find((t) => t.id === "subagents")!;
+    const open = (subagentId: string) =>
+      renderSlot(
+        { component: tabSlot.component as React.ComponentType<{ threadId: string }> },
+        { threadId: "thr_1" },
+        {
+          rpc: {
+            listSubagents: () => sampleListResult(),
+            getSubagentDetail: (input: unknown) =>
+              (input as { subagentId: string }).subagentId === "worker-1"
+                ? sampleWorkerDetail()
+                : { threadId: "thr_1", detail: null, hostWarning: null },
+          },
+          experimental_fixedTabTarget: { tabId: "subagents", target: { subagentId } },
+        },
+      );
+
+    const worker = open("worker-1");
+    expect(await worker.findByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+    worker.lifecycle.unmount();
+
+    const gone = open("agent-gone");
+    expect(await gone.findByText(/Nothing is known about this subagent/)).toBeTruthy();
+    gone.lifecycle.unmount();
+  });
+
+  it("offers to unfold only the tool calls that have something to show", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tabSlot = app.tabs.find((t) => t.id === "subagents")!;
+    const result = sampleWorkerDetail();
+    const [call] = result.detail!.steps[0]!.toolCalls;
+    result.detail!.steps[0]!.toolCalls = [
+      { ...call!, id: "silent", summary: "silent.json", outputPreview: null },
+      { ...call!, id: "loud", summary: "loud.json", outputPreview: "12 lines" },
+    ];
+    const slot = renderSlot(
+      { component: tabSlot.component as React.ComponentType<{ threadId: string }> },
+      { threadId: "thr_1" },
+      {
+        rpc: {
+          listSubagents: () => sampleListResult(),
+          getSubagentDetail: () => result,
+        },
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: /Worked for/ }));
+    expect(slot.getByText("loud.json").closest("button")).toBeTruthy();
+    expect(slot.getByText("silent.json").closest("button")).toBeNull();
+    slot.lifecycle.unmount();
+  });
+
   it("hands text selected in a subagent's message to the thread's own selection menu", async () => {
     const onSelectProse = vi.fn();
     const HostMessage = (_props: { onSelectProse: typeof onSelectProse }) => (
       <div data-markdown-preview="">Main thread message</div>
     );
+    const Panel = ({ children }: { children: React.ReactNode }) => {
+      const container = React.useRef<HTMLDivElement>(null);
+      useSelectionActions("thr_1", container);
+      return <div ref={container}>{children}</div>;
+    };
     const view = render(
       <>
         <div data-timeline-row-list="top-level">
@@ -343,7 +418,9 @@ describe("app.tsx frontend slots", () => {
             <HostMessage onSelectProse={onSelectProse} />
           </div>
         </div>
-        <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />
+        <Panel>
+          <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />
+        </Panel>
         <p>{" "}</p>
         <p>Below the message</p>
       </>,
@@ -378,6 +455,19 @@ describe("app.tsx frontend slots", () => {
     const startedAt = new Date(Date.now() - 90_000).toISOString();
     expect(formatDuration(2_000, startedAt, "running")).toBe("1m 30s");
     expect(formatDuration(2_000, startedAt, "completed")).toBe("2s");
+  });
+
+  it("keeps a live agent's time ticking between events", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-02T10:00:05.000Z") });
+    try {
+      const live = sampleListResult().subagents[0]!;
+      const view = render(<Duration of={live} />);
+      expect(view.container.textContent).toBe("5s");
+      act(() => void vi.advanceTimersByTime(3_000));
+      expect(view.container.textContent).toBe("8s");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("heads the Context Card and the Info section with the same label and agent count", async () => {
