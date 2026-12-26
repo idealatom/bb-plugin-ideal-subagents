@@ -1,4 +1,8 @@
-import type { JsonValue } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_copyToClipboard,
+  type JsonValue,
+} from "@get-bb/plugin-sdk/app";
+import { toast } from "sonner";
 import type {
   SubagentSource,
   SubagentStatus,
@@ -22,7 +26,7 @@ export function validateSubagentTabTarget(
   );
 }
 
-export const SUBAGENTS_TAB_TARGET_REF = {
+export const SUBAGENTS_TAB_REF = {
   id: "subagents",
   context: { kind: "thread" as const },
   availability: "fixed" as const,
@@ -94,10 +98,22 @@ export function formatTimeAgo(date: Date, now: number): string {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+export function formatCount(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 export function formatCompactCount(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(value);
+}
+
+export async function copyWithToast(text: string, what: string): Promise<void> {
+  if (await experimental_copyToClipboard({ text })) {
+    toast.success(`Copied ${what} to clipboard`);
+  } else {
+    toast.error(`Failed to copy ${what}`);
+  }
 }
 
 export function formatTokensSummary(tokens: SubagentTokens | null): string | null {

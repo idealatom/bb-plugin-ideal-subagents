@@ -1,5 +1,5 @@
 import { experimental_Icon as BbIcon } from "@get-bb/plugin-sdk/app";
-import { cn } from "@/lib/utils";
+import { cn } from "./cn.js";
 import type { SubagentStatus } from "../types.js";
 import { formatStatusLabel } from "./format.js";
 

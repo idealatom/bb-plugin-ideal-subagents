@@ -3,7 +3,7 @@ import {
   Markdown,
   experimental_Icon as BbIcon,
 } from "@get-bb/plugin-sdk/app";
-import { cn } from "@/lib/utils";
+import { cn } from "./cn.js";
 import type { SubagentDetail, SubagentToolCall } from "../types.js";
 import { AgentMessage } from "./AgentMessage.js";
 import { formatDuration } from "./format.js";
@@ -195,7 +195,8 @@ export function ActivityTimeline({
 }: {
   threadId: string;
   detail: SubagentDetail;
-  autoExpandThinking: "none" | "latest" | "all";
+  /** The setting: "latest", "all", or closed for anything else. */
+  autoExpandThinking: unknown;
   /** Message shown elsewhere as the final output. */
   hiddenText: string | null;
 }) {

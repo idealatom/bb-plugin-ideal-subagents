@@ -11,7 +11,8 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { SubagentSummary } from "../types.js";
 import {
-  SUBAGENTS_TAB_TARGET_REF,
+  SUBAGENTS_TAB_REF,
+  formatCount,
   formatDuration,
   formatTimeAgo,
   formatTokensSummary,
@@ -49,12 +50,12 @@ function describeWork(item: SubagentSummary): string {
     parts.push(
       item.runningChildCount > 0
         ? `${item.runningChildCount}/${item.childCount} workers`
-        : `${item.childCount} workers`,
+        : formatCount(item.childCount, "worker"),
     );
   } else if (item.latestActivity && item.status === "running") {
     parts.push(item.latestActivity);
   } else if (item.stepCount > 0) {
-    parts.push(`${item.stepCount} ${item.stepCount === 1 ? "step" : "steps"}`);
+    parts.push(formatCount(item.stepCount, "step"));
   }
   const tokens = formatTokensSummary(item.tokens);
   if (tokens) parts.push(tokens);
@@ -136,7 +137,7 @@ function SubagentsSection({
                 title={[item.title, time.tooltip].filter(Boolean).join("\n")}
                 onClick={() => {
                   panel.openTab({
-                    tab: SUBAGENTS_TAB_TARGET_REF,
+                    tab: SUBAGENTS_TAB_REF,
                     target: { subagentId: item.id },
                   });
                 }}

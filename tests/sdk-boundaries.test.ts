@@ -14,10 +14,6 @@ describe("public SDK boundary check", () => {
         /^sonner$/,
         /^clsx$/,
         /^tailwind-merge$/,
-        /^class-variance-authority$/,
-        /^@radix-ui\/.+$/,
-        /^vaul$/,
-        /^@\/.+$/,
       ],
     });
     expect(report.violations).toEqual([]);

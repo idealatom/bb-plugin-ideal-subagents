@@ -2,16 +2,16 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Markdown,
   experimental_Icon as BbIcon,
-  experimental_copyToClipboard,
   experimental_useAppPanel,
   type ExperimentalThreadTabProps,
   type JsonValue,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
+import { cn } from "./cn.js";
 import {
-  SUBAGENTS_TAB_TARGET_REF,
+  SUBAGENTS_TAB_REF,
   TASK_PROMPT_TAB_REF,
+  copyWithToast,
   parseTaskPromptTabParams,
 } from "./format.js";
 import { TimelineRow } from "./ActivityTimeline.js";
@@ -47,41 +47,24 @@ function downloadMarkdownFile(filename: string, content: string): void {
   }
 }
 
-export interface TaskPromptSectionProps {
-  subagentId: string;
-  title: string;
-  prompt: string;
-  open: boolean;
-  onToggleOpen: () => void;
-}
-
 export function TaskPromptSection({
   subagentId,
   title,
   prompt,
-  open,
-  onToggleOpen,
-}: TaskPromptSectionProps) {
+}: {
+  subagentId: string;
+  title: string;
+  prompt: string;
+}) {
   const panel = experimental_useAppPanel();
+  const [open, setOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"preview" | "raw">("preview");
 
-  useEffect(() => {
-    setViewMode("preview");
-  }, [prompt]);
-
-  const filename = useMemo(() => makePromptFilename(title), [title]);
-
-  const handleCopyPrompt = async () => {
-    const ok = await experimental_copyToClipboard({ text: prompt });
-    if (ok) toast.success("Copied task prompt to clipboard");
-    else toast.error("Failed to copy task prompt");
-  };
-
   const handleOpenTab = () => {
-    panel?.openTab({
+    panel.openTab({
       tab: TASK_PROMPT_TAB_REF,
       params: { subagentId, title },
-      title: filename,
+      title: makePromptFilename(title),
     });
   };
 
@@ -90,7 +73,7 @@ export function TaskPromptSection({
       icon="FileText"
       title="Task prompt"
       open={open}
-      onOpenChange={onToggleOpen}
+      onOpenChange={setOpen}
       trailing={
         <span className="flex shrink-0 items-center gap-2 text-xs text-subtle-foreground">
           {open && (
@@ -111,7 +94,7 @@ export function TaskPromptSection({
               </button>
               <button
                 type="button"
-                onClick={() => void handleCopyPrompt()}
+                onClick={() => void copyWithToast(prompt, "task prompt")}
                 title="Copy task prompt"
                 aria-label="Copy task prompt"
                 className="hover:text-foreground"
@@ -184,13 +167,6 @@ export function TaskPromptTab({
     section === "output" ? (detail?.finalOutput ?? null) : (detail?.prompt ?? null);
   const label = section === "output" ? "final output" : "task prompt";
 
-  const handleCopyContent = async () => {
-    if (!content) return;
-    const ok = await experimental_copyToClipboard({ text: content });
-    if (ok) toast.success(`Copied ${label} to clipboard`);
-    else toast.error(`Failed to copy ${label}`);
-  };
-
   const handleDownloadContent = () => {
     if (!content) return;
     try {
@@ -202,8 +178,8 @@ export function TaskPromptTab({
 
   const handleOpenSubagent = () => {
     if (!subagentId) return;
-    panel?.openTab({
-      tab: SUBAGENTS_TAB_TARGET_REF,
+    panel.openTab({
+      tab: SUBAGENTS_TAB_REF,
       target: { subagentId },
     });
   };
@@ -265,7 +241,7 @@ export function TaskPromptTab({
 
               <button
                 type="button"
-                onClick={() => void handleCopyContent()}
+                onClick={() => void copyWithToast(content, label)}
                 title={`Copy ${label}`}
                 aria-label={`Copy ${label}`}
                 className="inline-flex items-center justify-center rounded-md border border-border p-1 text-muted-foreground hover:bg-accent hover:text-foreground"

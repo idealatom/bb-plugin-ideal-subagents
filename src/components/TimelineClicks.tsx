@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { experimental_useAppPanel } from "@get-bb/plugin-sdk/app";
-import { SUBAGENTS_TAB_TARGET_REF } from "./format.js";
+import { SUBAGENTS_TAB_REF } from "./format.js";
 
 /** The launching call's id when `target` is in the header of a subagent's row. */
 function subagentCallId(
@@ -28,7 +28,7 @@ export function TimelineClicks({ threadId }: { threadId: string }) {
       const callId = subagentCallId(event.target, threadId);
       if (callId === null) return;
       const opened = panel.openTab({
-        tab: SUBAGENTS_TAB_TARGET_REF,
+        tab: SUBAGENTS_TAB_REF,
         target: { subagentId: callId },
       });
       if (!opened) return;

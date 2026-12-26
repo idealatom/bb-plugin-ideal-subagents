@@ -5,10 +5,11 @@ description: Explain, configure, or inspect the Ideal Subagents BB plugin, which
 
 # Ideal Subagents Plugin
 
-The `ideal-subagents` plugin (`bb-plugin-ideal-subagents`) displays subagents and workflow runs spawned inside a BB thread in two native surfaces:
+The `ideal-subagents` plugin (`bb-plugin-ideal-subagents`) displays subagents and workflow runs spawned inside a BB thread in three native surfaces:
 
-1. **Thread Info tab -> Subagents section:** Compact list of top-level subagents and workflows with a status icon (running, done, failed, unknown; the same icon everywhere), step/worker counts, and duration. Hidden when the thread has 0 subagents.
-2. **Right side panel -> Subagents tab:** Full inspector showing subagent switcher pills, drill-down into workflow workers and depth 2-3 nested subagents, collapsible `Task prompt`, activity drawn like bb's own timeline (open while the agent works, folded to `Worked for …` once it finishes), and the Markdown final output.
+1. **Thread Info tab -> Subagents section:** Foldable list of top-level subagents and workflows with a status icon (running, done, failed, unknown; the same icon everywhere), step/worker counts, how long each ran and when it ended. Hidden when the thread has 0 subagents.
+2. **Pinned thread card -> Subagents section:** The same list, four agents until expanded. Turned off with `showInThreadContextCard`.
+3. **Right side panel -> Subagents tab:** Full inspector showing subagent switcher pills, drill-down into workflow workers and depth 2-3 nested subagents, collapsible `Task prompt`, activity drawn like bb's own timeline (open while the agent works, folded to `Worked for …` once it finishes), and the Markdown final output. A click on an agent in the thread itself opens it here.
 
 ## Settings
 
