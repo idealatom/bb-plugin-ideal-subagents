@@ -1,337 +1,212 @@
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   LIMITS,
   capList,
   sortSubagents,
   truncateChars,
-  truncateText,
   type SubagentDetail,
-  type SubagentStatus,
   type SubagentStep,
-  type SubagentSummary,
   type SubagentToolCall,
 } from "../types.js";
+import {
+  Clipper,
+  asRecord,
+  asString,
+  elapsedMs,
+  emptyList,
+  isConfinedPath,
+  parseRecords,
+  statusFromFileAge,
+  type HostListResult,
+} from "./shared.js";
 
 export interface KimiAdapterOptions {
   homes?: string[];
   parentThreadActive?: boolean;
 }
 
-export interface KimiListResult {
-  summaries: SubagentSummary[];
-  truncated: boolean;
-  watchPaths: string[];
-  warning: string | null;
-}
-
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/u;
 
-function resolveKimiHomes(override?: string[]): string[] {
-  if (override) return override.map((h) => resolve(h));
-  const homes: string[] = [];
-  const envHome = process.env["KIMI_CODE_HOME"]?.trim();
-  if (envHome) homes.push(resolve(envHome));
-  homes.push(resolve(join(homedir(), ".kimi-code")));
-  homes.push(resolve(join(homedir(), ".kimi")));
-  return [...new Set(homes)];
+function kimiHomes(): string[] {
+  const configured = process.env["KIMI_CODE_HOME"]?.trim();
+  return [
+    ...(configured ? [resolve(configured)] : []),
+    join(homedir(), ".kimi-code"),
+    join(homedir(), ".kimi"),
+  ];
 }
 
-function isLexicallyInside(root: string, candidate: string): boolean {
-  const rel = relative(resolve(root), resolve(candidate));
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
-function isConfinedRealPath(root: string, candidate: string): boolean {
-  let realRoot: string;
+function listDir(home: string, dir: string): string[] {
+  if (!isConfinedPath(home, dir)) return [];
   try {
-    realRoot = realpathSync(resolve(root));
+    return readdirSync(dir);
   } catch {
-    return false;
-  }
-  const resolvedCandidate = resolve(candidate);
-  if (!isLexicallyInside(resolve(root), resolvedCandidate)) return false;
-  try {
-    const realCandidate = realpathSync(resolvedCandidate);
-    return isLexicallyInside(realRoot, realCandidate);
-  } catch {
-    return false;
+    return [];
   }
 }
 
-function findKimiSessionDir(
+/** Sessions lie under `sessions/`, directly or one workspace folder deeper. */
+function findSession(
   homes: readonly string[],
   providerThreadId: string,
-): { home: string; sessionDir: string } | null {
+): { home: string; dir: string } | null {
   if (!SAFE_ID_RE.test(providerThreadId)) return null;
-  const bareId = providerThreadId.startsWith("session_")
-    ? providerThreadId.slice("session_".length)
-    : providerThreadId;
-  const targetNames = new Set([providerThreadId, bareId]);
-
+  const names = [providerThreadId, providerThreadId.replace(/^session_/u, "")];
   for (const home of homes) {
-    const sessionsRoot = join(home, "sessions");
-    if (!isConfinedRealPath(home, sessionsRoot)) continue;
-    let workspaces: string[];
-    try {
-      workspaces = readdirSync(sessionsRoot);
-    } catch {
-      continue;
-    }
-    for (const ws of workspaces) {
-      const wsPath = join(sessionsRoot, ws);
-      if (!isConfinedRealPath(home, wsPath)) continue;
-      if (targetNames.has(ws)) {
-        return { home, sessionDir: wsPath };
-      }
-      let entries: string[];
-      try {
-        entries = readdirSync(wsPath);
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        if (targetNames.has(entry)) {
-          const full = join(wsPath, entry);
-          if (isConfinedRealPath(home, full)) {
-            return { home, sessionDir: full };
-          }
-        }
-      }
+    const root = join(home, "sessions");
+    for (const entry of listDir(home, root)) {
+      const candidates = names.includes(entry)
+        ? [join(root, entry)]
+        : listDir(home, join(root, entry))
+            .filter((name) => names.includes(name))
+            .map((name) => join(root, entry, name));
+      const dir = candidates.find((path) => isConfinedPath(home, path));
+      if (dir) return { home, dir };
     }
   }
   return null;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : null;
+function readToolCalls(raw: unknown, stepIndex: number): SubagentToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry: unknown, position) => {
+    const call = asRecord(entry);
+    if (!call) return [];
+    const args = asRecord(call.arguments);
+    const target =
+      asString(args?.path) ?? asString(args?.command) ?? JSON.stringify(args);
+    return [
+      {
+        id: asString(call.id) ?? `kimi-tc-${stepIndex}-${position}`,
+        name: asString(call.name) ?? "tool",
+        summary: args ? truncateChars(target, LIMITS.maxToolSummaryChars) : "",
+        status: "completed" as const,
+        durationMs: null,
+        outputPreview: null,
+      },
+    ];
+  });
 }
 
-function asStr(v: unknown): string | null {
-  return typeof v === "string" && v.trim() !== "" ? v : null;
-}
-
-function parseKimiSubagentFile(
+function readSubagent(
   home: string,
   filePath: string,
   parentThreadActive: boolean,
 ): SubagentDetail | null {
   const id = basename(filePath, ".jsonl");
-  if (!SAFE_ID_RE.test(id)) return null;
-  if (!isConfinedRealPath(home, filePath)) return null;
-
-  let raw: string;
+  if (!SAFE_ID_RE.test(id) || !isConfinedPath(home, filePath)) return null;
+  let content: string;
   try {
-    raw = readFileSync(filePath, "utf8");
+    content = readFileSync(filePath, "utf8");
   } catch {
     return null;
   }
 
+  const clip = new Clipper();
   const steps: SubagentStep[] = [];
   let prompt: string | null = null;
   let finalOutput: string | null = null;
   let model: string | null = null;
   let startedAt: string | null = null;
   let lastAt: string | null = null;
-  let latestActivity: string | null = null;
-  let truncated = false;
+  let latestActivity = "Running…";
 
-  for (const line of raw.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let rec: Record<string, unknown> | null = null;
-    try {
-      rec = asRecord(JSON.parse(trimmed));
-    } catch {
-      continue;
-    }
-    if (!rec) continue;
-    const ts = asStr(rec.timestamp) ?? asStr(rec.created_at);
-    if (ts && !startedAt) startedAt = ts;
-    if (ts) lastAt = ts;
-    const role = (asStr(rec.role) ?? "").toLowerCase();
-    const recModel = asStr(rec.model);
-    if (recModel) model = recModel;
+  for (const record of parseRecords(content)) {
+    const at = asString(record.timestamp) ?? asString(record.created_at);
+    startedAt ??= at;
+    lastAt = at ?? lastAt;
+    model = asString(record.model) ?? model;
+    const role = asString(record.role)?.toLowerCase();
+    const message = asString(record.content);
 
     if (role === "user" && prompt === null) {
-      const c = asStr(rec.content);
-      if (c) {
-        const b = truncateText(c, LIMITS.maxPromptOrOutputBytes);
-        prompt = b.value;
-        if (b.truncated) truncated = true;
-      }
+      prompt = message && clip.text(message, LIMITS.maxPromptOrOutputBytes);
       continue;
     }
+    const thoughts = asString(record.reasoning) ?? asString(record.thinking);
+    if (role !== "assistant" && !thoughts && !record.tool_calls) continue;
 
-    if (role === "assistant" || rec.reasoning || rec.thinking || rec.tool_calls) {
-      const thinkingRaw = asStr(rec.reasoning) ?? asStr(rec.thinking);
-      let thinking: string | null = null;
-      if (thinkingRaw) {
-        const b = truncateText(thinkingRaw, LIMITS.maxThinkingBytes);
-        thinking = b.value;
-        if (b.truncated) truncated = true;
-        latestActivity = "Thinking…";
-      }
-      const contentRaw = asStr(rec.content);
-      let text: string | null = null;
-      if (contentRaw) {
-        const b = truncateText(contentRaw, LIMITS.maxPromptOrOutputBytes);
-        text = b.value;
-        if (b.truncated) truncated = true;
-        finalOutput = text;
-        latestActivity = "Responding…";
-      }
-      const toolCalls: SubagentToolCall[] = [];
-      if (Array.isArray(rec.tool_calls)) {
-        for (let i = 0; i < rec.tool_calls.length; i++) {
-          const tc = asRecord(rec.tool_calls[i]);
-          if (!tc) continue;
-          const name = asStr(tc.name) ?? "tool";
-          const args = asRecord(tc.arguments);
-          const summary = args
-            ? truncateChars(
-                asStr(args.path) ??
-                  asStr(args.command) ??
-                  JSON.stringify(args),
-                LIMITS.maxToolSummaryChars,
-              ).value
-            : "";
-          toolCalls.push({
-            id: asStr(tc.id) ?? `kimi-tc-${steps.length}-${i}`,
-            name,
-            summary,
-            status: "completed",
-            durationMs: null,
-            outputPreview: null,
-          });
-          latestActivity = summary ? `${name} ${summary}` : name;
-        }
-      }
-      steps.push({
-        index: steps.length + 1,
-        turnIndex: 1,
-        timestamp: ts,
-        status: "completed",
-        model,
-        thinking,
-        text,
-        toolCalls,
-      });
+    const text = message && clip.text(message, LIMITS.maxPromptOrOutputBytes);
+    const toolCalls = readToolCalls(record.tool_calls, steps.length);
+    const lastCall = toolCalls.at(-1);
+    if (thoughts) latestActivity = "Thinking…";
+    if (text) {
+      finalOutput = text;
+      latestActivity = "Responding…";
     }
+    if (lastCall) latestActivity = `${lastCall.name} ${lastCall.summary}`.trim();
+    steps.push({
+      index: steps.length + 1,
+      turnIndex: 1,
+      timestamp: at,
+      status: "completed",
+      model,
+      thinking: thoughts && clip.text(thoughts, LIMITS.maxThinkingBytes),
+      text,
+      toolCalls,
+    });
   }
 
-  let status: SubagentStatus = finalOutput ? "completed" : "running";
-  if (status === "running" && !parentThreadActive) {
-    try {
-      const mtime = statSync(filePath).mtimeMs;
-      if (Date.now() - mtime > 120_000) status = "completed";
-    } catch {
-      status = "unknown";
-    }
-  }
-
+  const status = finalOutput
+    ? "completed"
+    : parentThreadActive
+      ? "running"
+      : statusFromFileAge(filePath);
   const finishedAt = status === "completed" ? lastAt : null;
-  let durationMs: number | null = null;
-  if (startedAt && finishedAt) {
-    const diff = Date.parse(finishedAt) - Date.parse(startedAt);
-    if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-  }
-
-  const toolCallCount = steps.reduce((acc, s) => acc + s.toolCalls.length, 0);
-  const cappedSteps = capList(steps, LIMITS.maxSteps, true);
-  if (cappedSteps.truncated) truncated = true;
-
-  const title = prompt
-    ? truncateChars(prompt.split(/\r?\n/u)[0] ?? id, 80).value
-    : id;
-
-  const summary: SubagentSummary = {
-    id,
-    parentId: null,
-    source: "kimi-code",
-    kind: "subagent",
-    title,
-    subagentType: null,
-    model,
-    status,
-    startedAt,
-    finishedAt,
-    durationMs,
-    stepCount: steps.length,
-    toolCallCount,
-    childCount: 0,
-    runningChildCount: 0,
-    latestActivity:
-      status === "completed"
-        ? "Completed"
-        : latestActivity
-          ? truncateChars(latestActivity, 160).value
-          : "Running…",
-    tokens: null,
-  };
 
   return {
-    summary,
+    summary: {
+      id,
+      parentId: null,
+      source: "kimi-code",
+      kind: "subagent",
+      title: truncateChars(prompt?.split(/\r?\n/u)[0] ?? id, 80),
+      subagentType: null,
+      model,
+      status,
+      startedAt,
+      finishedAt,
+      durationMs: elapsedMs(startedAt, finishedAt),
+      stepCount: steps.length,
+      toolCallCount: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
+      childCount: 0,
+      runningChildCount: 0,
+      latestActivity:
+        status === "completed"
+          ? "Completed"
+          : truncateChars(latestActivity, LIMITS.maxActivityChars),
+      tokens: null,
+    },
     prompt,
     finalOutput,
-    steps: cappedSteps.items,
+    steps: clip.list(steps, LIMITS.maxSteps, true),
     children: [],
-    truncated,
+    truncated: clip.truncated,
   };
 }
 
 export async function listKimiSubagents(
   providerThreadId: string,
-  opts: KimiAdapterOptions = {},
-): Promise<KimiListResult> {
-  const homes = resolveKimiHomes(opts.homes);
-  const found = findKimiSessionDir(homes, providerThreadId);
-  if (!found) {
-    return { summaries: [], truncated: false, watchPaths: [], warning: null };
-  }
-  const subDir = join(found.sessionDir, "subagents");
-  if (!isConfinedRealPath(found.home, subDir) || !existsSync(subDir)) {
-    return {
-      summaries: [],
-      truncated: false,
-      watchPaths: [found.sessionDir],
-      warning: null,
-    };
-  }
-  let files: string[];
-  try {
-    files = readdirSync(subDir).filter(
-      (f) => f.endsWith(".jsonl") && SAFE_ID_RE.test(basename(f, ".jsonl")),
-    );
-  } catch {
-    return { summaries: [], truncated: false, watchPaths: [], warning: null };
-  }
+  { homes = kimiHomes(), parentThreadActive = false }: KimiAdapterOptions = {},
+): Promise<HostListResult> {
+  const session = findSession(homes, providerThreadId);
+  if (!session) return emptyList();
+  const dir = join(session.dir, "subagents");
+  if (!isConfinedPath(session.home, dir)) return emptyList([session.dir]);
 
-  const summaries: SubagentSummary[] = [];
-  for (const name of files) {
-    const full = join(subDir, name);
-    const detail = parseKimiSubagentFile(
-      found.home,
-      full,
-      opts.parentThreadActive ?? false,
-    );
-    if (detail) summaries.push(detail.summary);
-  }
-  const sorted = sortSubagents(summaries);
-  const capped = capList(sorted, LIMITS.maxTopLevel, false);
+  const summaries = listDir(session.home, dir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .map((name) =>
+      readSubagent(session.home, join(dir, name), parentThreadActive),
+    )
+    .flatMap((detail) => (detail ? [detail.summary] : []));
+  const capped = capList(sortSubagents(summaries), LIMITS.maxTopLevel);
   return {
     summaries: capped.items,
     truncated: capped.truncated,
-    watchPaths: [subDir],
+    watchPaths: [dir],
     warning: null,
   };
 }
@@ -339,16 +214,13 @@ export async function listKimiSubagents(
 export async function getKimiSubagentDetail(
   providerThreadId: string,
   subagentId: string,
-  opts: KimiAdapterOptions = {},
+  { homes = kimiHomes(), parentThreadActive = false }: KimiAdapterOptions = {},
 ): Promise<SubagentDetail | null> {
-  if (!SAFE_ID_RE.test(subagentId)) return null;
-  const homes = resolveKimiHomes(opts.homes);
-  const found = findKimiSessionDir(homes, providerThreadId);
-  if (!found) return null;
-  const filePath = resolve(join(found.sessionDir, "subagents", `${subagentId}.jsonl`));
-  return parseKimiSubagentFile(
-    found.home,
-    filePath,
-    opts.parentThreadActive ?? false,
+  const session = findSession(homes, providerThreadId);
+  if (!session || !SAFE_ID_RE.test(subagentId)) return null;
+  return readSubagent(
+    session.home,
+    join(session.dir, "subagents", `${subagentId}.jsonl`),
+    parentThreadActive,
   );
 }

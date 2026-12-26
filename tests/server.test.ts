@@ -201,6 +201,7 @@ describe("server.ts orchestrator", () => {
     await harness.behavior.callRpc("setThreadWatch", {
       threadId: "thr_3",
       active: true,
+      viewerId: "pane-1",
     });
     expect(hostCalls).toContain("watchHostThread");
 
@@ -211,6 +212,7 @@ describe("server.ts orchestrator", () => {
     await harness.behavior.callRpc("setThreadWatch", {
       threadId: "thr_3",
       active: false,
+      viewerId: "pane-1",
     });
     expect(hostCalls).toContain("unwatchHostThread");
 
@@ -532,7 +534,7 @@ describe("server.ts orchestrator", () => {
 
   it("re-reads events only after the thread advances", async () => {
     const thread = makeThreadResponse({ id: "thr_cache", providerId: "claude-code" });
-    const reads: Array<string | undefined> = [];
+    const reads: Array<number | undefined> = [];
     const all = [1, 2].map((seq) => ({
       id: `ev_${seq}`,
       scope: { kind: "thread" as const },
@@ -558,7 +560,7 @@ describe("server.ts orchestrator", () => {
         threads: {
           get: async () => thread,
           events: {
-            list: async (args: { afterSeq?: string }) => {
+            list: async (args: { afterSeq?: number }) => {
               reads.push(args.afterSeq);
               return all.slice(0, visible).filter((e) => e.seq > Number(args.afterSeq ?? 0));
             },
@@ -584,7 +586,7 @@ describe("server.ts orchestrator", () => {
         sequence: 2,
       });
       expect(await count()).toBe(2);
-      expect(reads).toEqual([undefined, "1"]);
+      expect(reads).toEqual([undefined, 1]);
     } finally {
       await harness.lifecycle.dispose();
     }

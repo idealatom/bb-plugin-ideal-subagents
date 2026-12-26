@@ -4,52 +4,49 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import {
   LIMITS,
   capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
-  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentSummary,
 } from "../types.js";
+import {
+  Clipper,
+  asCount,
+  asRecord,
+  asString,
+  elapsedMs,
+  emptyList,
+  isConfinedPath,
+  parseRecord,
+  statusFromFileAge,
+  toIso,
+  type HostListResult,
+} from "./shared.js";
 
 export interface ZcodeAdapterOptions {
   homes?: string[];
   parentThreadActive?: boolean;
 }
 
-export interface ZcodeListResult {
-  summaries: SubagentSummary[];
-  truncated: boolean;
-  watchPaths: string[];
-  warning: string | null;
-}
-
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/u;
 const SAFE_AGENT_SUFFIX_RE = /^[a-zA-Z0-9_-]{1,128}$/u;
-const STALE_RUNNING_MS = 120_000;
 const OUTPUT_READ_BUFFER_BYTES = LIMITS.maxPromptOrOutputBytes + 1024;
 
-function resolveZcodeHomes(override?: string[]): string[] {
-  if (override) return override.map((h) => resolve(h));
-  const homes: string[] = [];
-  const envHome = process.env["ZCODE_HOME"]?.trim();
-  if (envHome) homes.push(resolve(envHome));
-  homes.push(resolve(join(homedir(), ".zcode")));
-  return [...new Set(homes)];
-}
-
-function isLexicallyInside(root: string, candidate: string): boolean {
-  const rel = relative(resolve(root), resolve(candidate));
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+function zcodeHomes(): string[] {
+  const configured = process.env["ZCODE_HOME"]?.trim();
+  return [
+    ...(configured ? [resolve(configured)] : []),
+    join(homedir(), ".zcode"),
+  ];
 }
 
 function isExistingDir(p: string): boolean {
@@ -60,82 +57,30 @@ function isExistingDir(p: string): boolean {
   }
 }
 
-function isConfinedRealPath(root: string, candidate: string): boolean {
-  const resolvedRoot = resolve(root);
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(resolvedRoot);
-  } catch {
-    return false;
-  }
-  const resolvedCandidate = resolve(candidate);
-  if (
-    !isLexicallyInside(resolvedRoot, resolvedCandidate) &&
-    !isLexicallyInside(realRoot, resolvedCandidate)
-  ) {
-    return false;
-  }
-  try {
-    const realCandidate = realpathSync(resolvedCandidate);
-    return isLexicallyInside(realRoot, realCandidate);
-  } catch {
-    return false;
-  }
-}
-
+/** The thread's agents folder, or where it will appear while there is none. */
 function findZcodeAgentsDir(
   homes: readonly string[],
   providerThreadId: string,
-): { agentsDir: string | null; fallbackWatchPaths: string[] } {
+): { agentsDir: string | null; parentDirs: string[] } {
+  const parentDirs: string[] = [];
   if (!SAFE_THREAD_ID_RE.test(providerThreadId)) {
-    return { agentsDir: null, fallbackWatchPaths: [] };
+    return { agentsDir: null, parentDirs };
   }
-  const fallbackWatchPaths: string[] = [];
   for (const home of homes) {
-    const agentsRoot = join(home, "cli", "agents");
-    const agentsDir = join(agentsRoot, providerThreadId);
-    if (isConfinedRealPath(home, agentsDir) && isExistingDir(agentsDir)) {
-      return { agentsDir, fallbackWatchPaths: [] };
+    const parentDir = join(home, "cli", "agents");
+    const agentsDir = join(parentDir, providerThreadId);
+    if (isConfinedPath(home, agentsDir) && isExistingDir(agentsDir)) {
+      return { agentsDir, parentDirs: [] };
     }
-    if (isConfinedRealPath(home, agentsRoot) && isExistingDir(agentsRoot)) {
-      fallbackWatchPaths.push(agentsRoot);
+    if (isConfinedPath(home, parentDir) && isExistingDir(parentDir)) {
+      parentDirs.push(parentDir);
     }
   }
-  return { agentsDir: null, fallbackWatchPaths };
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : null;
-}
-
-function asStr(v: unknown): string | null {
-  return typeof v === "string" && v.trim() !== "" ? v : null;
-}
-
-function asNonNegInt(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0
-    ? Math.round(v)
-    : null;
-}
-
-function toIso(v: unknown): string | null {
-  if (typeof v === "number" && Number.isFinite(v)) {
-    const d = new Date(v);
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
-  }
-  if (typeof v === "string" && v.trim() !== "") {
-    const parsed = Date.parse(v);
-    if (!Number.isFinite(parsed)) return null;
-    const d = new Date(parsed);
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
-  }
-  return null;
+  return { agentsDir: null, parentDirs };
 }
 
 function normalizeAgentId(raw: unknown, fallbackSuffix: string): string {
-  const candidate = asStr(raw)?.trim();
+  const candidate = asString(raw)?.trim();
   if (candidate) {
     const bare = candidate.startsWith("agent_")
       ? candidate.slice("agent_".length)
@@ -219,8 +164,8 @@ function readAgentOutput(
   meta: Record<string, unknown>,
 ): { text: string; exceededFile: boolean } | null {
   const candidates = [
-    asStr(meta.outputFile),
-    asStr(meta.taskOutputFile),
+    asString(meta.outputFile),
+    asString(meta.taskOutputFile),
     join(metaDir, "output.txt"),
     join(metaDir, "task.output"),
   ];
@@ -229,7 +174,7 @@ function readAgentOutput(
     const c = isAbsolute(rawCandidate)
       ? rawCandidate
       : join(metaDir, rawCandidate);
-    if (!isConfinedRealPath(metaDir, c)) continue;
+    if (!isConfinedPath(metaDir, c)) continue;
     const res = readBoundedPrefix(c, OUTPUT_READ_BUFFER_BYTES);
     if (res && res.text.trim() !== "") return res;
   }
@@ -254,33 +199,30 @@ function parseZcodeAgentDir(
     ? dirName.slice("agent_".length)
     : dirName;
   if (!SAFE_AGENT_SUFFIX_RE.test(id)) return null;
-  if (!isConfinedRealPath(agentsDir, agentDir)) return null;
+  if (!isConfinedPath(agentsDir, agentDir)) return null;
 
   const metaPath = join(agentDir, "metadata.json");
-  if (!isConfinedRealPath(agentDir, metaPath)) return null;
+  if (!isConfinedPath(agentDir, metaPath)) return null;
 
-  let meta: Record<string, unknown> | null = null;
+  let metaJson: string;
   try {
-    meta = asRecord(JSON.parse(readFileSync(metaPath, "utf8")));
+    metaJson = readFileSync(metaPath, "utf8");
   } catch {
     return null;
   }
+  const meta = parseRecord(metaJson);
   if (!meta) return null;
 
   const agentId = normalizeAgentId(meta.agentId, id);
-  const promptRaw = asStr(meta.prompt);
-  let prompt: string | null = null;
-  let truncated = false;
-  if (promptRaw) {
-    const bounded = truncateText(promptRaw, LIMITS.maxPromptOrOutputBytes);
-    prompt = bounded.value;
-    if (bounded.truncated) truncated = true;
-  }
+  const clip = new Clipper();
+  const promptRaw = asString(meta.prompt);
+  const prompt =
+    promptRaw && clip.text(promptRaw, LIMITS.maxPromptOrOutputBytes);
 
   const profile = asRecord(meta.profileSnapshot);
-  const subagentType = asStr(profile?.name) ?? asStr(meta.profileId);
+  const subagentType = asString(profile?.name) ?? asString(meta.profileId);
   const rawTitle =
-    asStr(meta.description) ??
+    asString(meta.description) ??
     (prompt
       ? truncateChars(
           prompt
@@ -288,18 +230,13 @@ function parseZcodeAgentDir(
             .map((l) => l.trim())
             .find(Boolean) ?? agentId,
           80,
-        ).value
+        )
       : agentId);
-  const title = truncateChars(rawTitle, 200).value;
+  const title = truncateChars(rawTitle, LIMITS.maxTitleChars);
 
   let status = mapZcodeStatus(meta.status);
   if (status === "running" && !parentThreadActive) {
-    try {
-      const mtime = statSync(metaPath).mtimeMs;
-      if (Date.now() - mtime > STALE_RUNNING_MS) status = "completed";
-    } catch {
-      status = "unknown";
-    }
+    status = statusFromFileAge(metaPath);
   }
 
   const startedAt = toIso(meta.createdAt);
@@ -308,24 +245,17 @@ function parseZcodeAgentDir(
       ? (toIso(meta.completedAt) ?? toIso(meta.updatedAt))
       : null;
 
-  let durationMs = asNonNegInt(meta.totalDurationMs);
-  if (durationMs === null && startedAt && finishedAt) {
-    const diff = Date.parse(finishedAt) - Date.parse(startedAt);
-    if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-  }
+  const durationMs =
+    asCount(meta.totalDurationMs) ?? elapsedMs(startedAt, finishedAt);
 
   const usage = asRecord(meta.usage);
-  const inputTokens = usage ? asNonNegInt(usage.inputTokens) : null;
-  const outputTokens = usage ? asNonNegInt(usage.outputTokens) : null;
-  const cacheReadTokens = usage ? asNonNegInt(usage.cacheReadTokens) : null;
+  const input = asCount(usage?.inputTokens);
+  const output = asCount(usage?.outputTokens);
+  const cacheRead = asCount(usage?.cacheReadTokens);
   const tokens =
-    inputTokens !== null || outputTokens !== null || cacheReadTokens !== null
-      ? {
-          input: inputTokens,
-          output: outputTokens,
-          cacheRead: cacheReadTokens,
-        }
-      : null;
+    input === null && output === null && cacheRead === null
+      ? null
+      : { input, output, cacheRead };
 
   const latestActivity =
     status === "completed"
@@ -352,7 +282,7 @@ function parseZcodeAgentDir(
     finishedAt,
     durationMs,
     stepCount: 0,
-    toolCallCount: asNonNegInt(meta.totalToolUseCount) ?? 0,
+    toolCallCount: asCount(meta.totalToolUseCount) ?? 0,
     childCount: 0,
     runningChildCount: 0,
     latestActivity,
@@ -366,12 +296,12 @@ function parseZcodeAgentDir(
       finalOutput: null,
       steps: [],
       children: [],
-      truncated,
+      truncated: clip.truncated,
     },
     dirSuffix: id,
     agentDir,
     meta,
-    parentSessionId: asStr(meta.parentSessionId),
+    parentSessionId: asString(meta.parentSessionId),
   };
 }
 
@@ -472,7 +402,7 @@ function loadZcodeAgents(
       (c) => c.status === "running",
     ).length;
     const sortedChildren = sortChildSubagents(children);
-    const cappedChildren = capList(sortedChildren, LIMITS.maxChildren, false);
+    const cappedChildren = capList(sortedChildren, LIMITS.maxChildren);
     parentParsed.detail.children = cappedChildren.items;
     if (cappedChildren.truncated) parentParsed.detail.truncated = true;
   }
@@ -480,43 +410,18 @@ function loadZcodeAgents(
   return parsedMap;
 }
 
-export function getZcodeWatchPaths(
-  providerThreadId: string,
-  opts: ZcodeAdapterOptions = {},
-): string[] {
-  const homes = resolveZcodeHomes(opts.homes);
-  const { agentsDir, fallbackWatchPaths } = findZcodeAgentsDir(
-    homes,
-    providerThreadId,
-  );
-  return agentsDir ? [agentsDir] : fallbackWatchPaths;
-}
-
 export async function listZcodeSubagents(
   providerThreadId: string,
-  opts: ZcodeAdapterOptions = {},
-): Promise<ZcodeListResult> {
-  const homes = resolveZcodeHomes(opts.homes);
-  const { agentsDir, fallbackWatchPaths } = findZcodeAgentsDir(
-    homes,
-    providerThreadId,
-  );
-  if (!agentsDir) {
-    return {
-      summaries: [],
-      truncated: false,
-      watchPaths: fallbackWatchPaths,
-      warning: null,
-    };
-  }
+  { homes = zcodeHomes(), parentThreadActive = false }: ZcodeAdapterOptions = {},
+): Promise<HostListResult> {
+  const { agentsDir, parentDirs } = findZcodeAgentsDir(homes, providerThreadId);
+  if (!agentsDir) return emptyList(parentDirs);
 
-  const parsedMap = loadZcodeAgents(agentsDir, opts.parentThreadActive ?? false);
-  const topLevel = Array.from(parsedMap.values())
-    .map((p) => p.detail.summary)
-    .filter((s) => s.parentId === null);
-  const sorted = sortSubagents(topLevel);
-  const capped = capList(sorted, LIMITS.maxTopLevel, false);
-
+  const agents = loadZcodeAgents(agentsDir, parentThreadActive);
+  const topLevel = Array.from(agents.values())
+    .map((agent) => agent.detail.summary)
+    .filter((summary) => summary.parentId === null);
+  const capped = capList(sortSubagents(topLevel), LIMITS.maxTopLevel);
   return {
     summaries: capped.items,
     truncated: capped.truncated,
@@ -528,29 +433,29 @@ export async function listZcodeSubagents(
 export async function getZcodeSubagentDetail(
   providerThreadId: string,
   subagentId: string,
-  opts: ZcodeAdapterOptions = {},
+  { homes = zcodeHomes(), parentThreadActive = false }: ZcodeAdapterOptions = {},
 ): Promise<SubagentDetail | null> {
   const bareId = subagentId.startsWith("agent_")
     ? subagentId.slice("agent_".length)
     : subagentId;
   if (!SAFE_AGENT_SUFFIX_RE.test(bareId)) return null;
 
-  const homes = resolveZcodeHomes(opts.homes);
   const { agentsDir } = findZcodeAgentsDir(homes, providerThreadId);
   if (!agentsDir) return null;
 
-  const parsedMap = loadZcodeAgents(agentsDir, opts.parentThreadActive ?? false);
+  const parsedMap = loadZcodeAgents(agentsDir, parentThreadActive);
   const key = resolveAgentKey(parsedMap, subagentId);
   if (!key) return null;
 
   const target = parsedMap.get(key)!;
   const outputRes = readAgentOutput(target.agentDir, target.meta);
   if (outputRes) {
-    const bounded = truncateText(outputRes.text, LIMITS.maxPromptOrOutputBytes);
-    target.detail.finalOutput = bounded.value;
-    if (bounded.truncated || outputRes.exceededFile) {
-      target.detail.truncated = true;
-    }
+    const clip = new Clipper();
+    target.detail.finalOutput = clip.text(
+      outputRes.text,
+      LIMITS.maxPromptOrOutputBytes,
+    );
+    target.detail.truncated ||= clip.truncated || outputRes.exceededFile;
   }
 
   return target.detail;

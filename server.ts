@@ -6,24 +6,21 @@ import {
   type HostProviderKind,
 } from "./contract.js";
 import {
+  SubagentReducer,
   extractProviderThreadId,
-  isSubagentEvent,
-  reduceBbEventsToSubagents,
-  type RawBbThreadEvent,
-  type ReducedBbEvents,
+  type ReducedThreadEvents,
 } from "./src/adapters/bb-events.js";
 import {
   LIMITS,
   capList,
   sortSubagents,
-  type SubagentDetail,
   type SubagentSummary,
 } from "./src/types.js";
 
 const EVENT_PAGE_LIMIT = 100;
 const MAX_CACHED_THREADS = 64;
-const MAX_CACHED_EVENTS_PER_THREAD = 10_000;
-const SERVER_VIEWER_LEASE_MS = 95_000;
+/** Longer than the pause between a viewer's renewals (useSubagents.ts). */
+const VIEWER_LEASE_MS = 95_000;
 const WATCH_REFRESH_MIN_INTERVAL_MS = 1_500;
 
 const RELEVANT_EVENT_TYPES = [
@@ -39,102 +36,57 @@ const RELEVANT_EVENT_TYPES = [
   "item/reasoning/textDelta",
 ] as const;
 
-interface ThreadEventCacheEntry {
+/** Providers that keep their subagents in files of their own. */
+const HOST_KIND_BY_PROVIDER: Record<string, HostProviderKind> = {
+  agy: "agy",
+  antigravity: "agy",
+  "acp-antigravity": "agy",
+  opencode: "opencode",
+  "acp-opencode": "opencode",
+  "kimi-code": "kimi-code",
+  "acp-kimi-code": "kimi-code",
+  zcode: "zcode",
+  "acp-zcode": "zcode",
+  "acp-zcode-cli": "zcode",
+};
+
+interface ThreadEvents {
   lastSeq: number;
-  /** Only the events that can affect a subagent. */
-  events: RawBbThreadEvent[];
+  reducer: SubagentReducer;
+  /** What the reducer holds, dropped when it reads on. */
+  reduced: ReducedThreadEvents | null;
   providerThreadId: string | null;
   /** The thread advanced since the last read. */
   stale: boolean;
-  /** Reduction of `events`, dropped when they change. */
-  reduced: ReducedBbEvents | null;
+  reading: Promise<void> | null;
 }
 
-interface WatchedThreadRecord {
-  hostId: string;
+/** Where a thread's subagent files are. */
+interface HostSource {
+  environmentId: string;
   providerKind: HostProviderKind;
   providerThreadId: string;
+}
+
+interface ThreadWatch {
+  /** Panels showing the thread; one that stops renewing its lease drops out. */
   viewers: Map<string, ReturnType<typeof setTimeout>>;
+  /** What the host watches, once it was asked to. */
+  target: { hostId: string; source: HostSource } | null;
+  refreshedAt: number;
 }
 
-function mapProviderToHostKind(providerId: string | null): HostProviderKind | null {
-  if (!providerId) return null;
-  if (
-    providerId === "agy" ||
-    providerId === "acp-antigravity" ||
-    providerId === "antigravity"
-  ) {
-    return "agy";
-  }
-  if (providerId === "acp-opencode" || providerId === "opencode") return "opencode";
-  if (providerId === "acp-kimi-code" || providerId === "kimi-code") {
-    return "kimi-code";
-  }
-  if (
-    providerId === "acp-zcode-cli" ||
-    providerId === "acp-zcode" ||
-    providerId === "zcode"
-  ) {
-    return "zcode";
-  }
-  return null;
-}
-
-function normalizeEventRows(raw: unknown): RawBbThreadEvent[] {
-  const rows = Array.isArray(raw)
-    ? raw
-    : typeof raw === "object" &&
-        raw !== null &&
-        Array.isArray((raw as { events?: unknown }).events)
-      ? (raw as { events: unknown[] }).events
-      : [];
-
-  const result: RawBbThreadEvent[] = [];
-  for (const r of rows) {
-    if (typeof r !== "object" || r === null) continue;
-    const rec = r as Record<string, unknown>;
-    const seq =
-      typeof rec.seq === "number"
-        ? rec.seq
-        : typeof rec.sequence === "number"
-          ? rec.sequence
-          : 0;
-    const type = typeof rec.type === "string" ? rec.type : "";
-    if (!type) continue;
-    result.push({
-      sequence: seq,
-      type,
-      itemId: typeof rec.itemId === "string" ? rec.itemId : null,
-      itemKind: typeof rec.itemKind === "string" ? rec.itemKind : null,
-      parentToolCallId:
-        typeof rec.parentToolCallId === "string" ? rec.parentToolCallId : null,
-      providerThreadId:
-        typeof rec.providerThreadId === "string" ? rec.providerThreadId : null,
-      createdAt:
-        typeof rec.createdAt === "number" || typeof rec.createdAt === "string"
-          ? rec.createdAt
-          : null,
-      data: rec.data,
-    });
-  }
-  return result;
-}
-
+/** A host that read the files knows more about an agent than bb's events. */
 function mergeSummaries(
   bbSummaries: readonly SubagentSummary[],
   hostSummaries: readonly SubagentSummary[],
-): { subagents: SubagentSummary[]; truncated: boolean } {
-  const byId = new Map<string, SubagentSummary>();
-  for (const item of bbSummaries) {
-    byId.set(item.id, item);
-  }
+): { items: SubagentSummary[]; truncated: boolean } {
+  const byId = new Map(bbSummaries.map((item) => [item.id, item]));
   for (const item of hostSummaries) {
     const callIds = byId.get(item.id)?.callIds;
     byId.set(item.id, callIds ? { ...item, callIds } : item);
   }
-  const sorted = sortSubagents(Array.from(byId.values()));
-  const capped = capList(sorted, LIMITS.maxTopLevel, false);
-  return { subagents: capped.items, truncated: capped.truncated };
+  return capList(sortSubagents([...byId.values()]), LIMITS.maxTopLevel);
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -162,327 +114,215 @@ export default async function plugin(bb: BbPluginApi) {
     experimental_signals: hostSignals,
   });
 
-  const eventCache = new Map<string, ThreadEventCacheEntry>();
-  const inflightEventLoads = new Map<string, Promise<ThreadEventCacheEntry>>();
-  const watchedThreads = new Map<string, WatchedThreadRecord>();
-  const lastWatchRefreshAt = new Map<string, number>();
-  const inflightWatchRefreshes = new Set<string>();
-  const viewerGenerations = new Map<string, number>();
-  const hostIdByEnvCache = new Map<string, string | null>();
-  let cachedPrimaryHostId: string | null | undefined = undefined;
-  let disposed = false;
+  const eventsByThread = new Map<string, ThreadEvents>();
+  const watches = new Map<string, ThreadWatch>();
 
-  const touchEventCache = (threadId: string, entry: ThreadEventCacheEntry) => {
-    eventCache.delete(threadId);
-    eventCache.set(threadId, entry);
-    while (eventCache.size > MAX_CACHED_THREADS) {
-      const oldestKey = eventCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      eventCache.delete(oldestKey);
+  /** The thread's cached events; the least recently used threads drop out. */
+  function cachedEvents(threadId: string): ThreadEvents {
+    const events: ThreadEvents = eventsByThread.get(threadId) ?? {
+      lastSeq: 0,
+      reducer: new SubagentReducer(),
+      reduced: null,
+      providerThreadId: null,
+      stale: true,
+      reading: null,
+    };
+    eventsByThread.delete(threadId);
+    eventsByThread.set(threadId, events);
+    if (eventsByThread.size > MAX_CACHED_THREADS) {
+      const [oldest] = eventsByThread.keys();
+      eventsByThread.delete(oldest!);
     }
-  };
-
-  function viewerGenKey(threadId: string, viewerId: string): string {
-    return `${threadId}\0${viewerId}`;
+    return events;
   }
 
-  function bumpViewerGen(threadId: string, viewerId: string): number {
-    const key = viewerGenKey(threadId, viewerId);
-    const next = (viewerGenerations.get(key) ?? 0) + 1;
-    viewerGenerations.set(key, next);
-    return next;
-  }
-
-  async function releaseViewer(
+  async function readNewEvents(
     threadId: string,
-    viewerId: string,
-    signal?: AbortSignal,
+    events: ThreadEvents,
   ): Promise<void> {
-    const rec = watchedThreads.get(threadId);
-    if (!rec) return;
-    const timer = rec.viewers.get(viewerId);
-    if (timer) {
-      clearTimeout(timer);
-      rec.viewers.delete(viewerId);
-    }
-    if (rec.viewers.size > 0) return;
-
-    watchedThreads.delete(threadId);
-    if (disposed) return;
+    events.stale = false;
     try {
-      await hostClient.call(
-        "unwatchHostThread",
-        { threadId },
-        { hostId: rec.hostId, ...(signal ? { signal } : {}) },
-      );
-    } catch {
-      // host may already be offline
-    }
-  }
-
-  async function resolveHostId(environmentId: string | null): Promise<string | null> {
-    if (environmentId) {
-      if (hostIdByEnvCache.has(environmentId)) {
-        return hostIdByEnvCache.get(environmentId) ?? null;
-      }
-      try {
-        const env = (await bb.sdk.environments.get({
-          environmentId,
-        })) as { hostId?: string | null } | null;
-        const hostId = env?.hostId ?? null;
-        if (hostId !== null) {
-          hostIdByEnvCache.set(environmentId, hostId);
-        }
-        return hostId;
-      } catch {
-        // fall through to primary host
-      }
-    }
-    if (cachedPrimaryHostId) return cachedPrimaryHostId;
-    try {
-      const cfg = (await bb.sdk.system.config()) as {
-        primaryHostId?: string | null;
-      };
-      if (cfg?.primaryHostId) {
-        cachedPrimaryHostId = cfg.primaryHostId;
-      }
-      return cfg?.primaryHostId ?? null;
-    } catch {
-      // Do not poison cache on transient config lookup error
-      return null;
-    }
-  }
-
-  /** Reads the thread's new events, or answers from cache when it has none. */
-  async function loadThreadEvents(threadId: string): Promise<ThreadEventCacheEntry> {
-    for (;;) {
-      const inflight = inflightEventLoads.get(threadId);
-      const entry = inflight ? await inflight : eventCache.get(threadId);
-      if (entry && !entry.stale) {
-        touchEventCache(threadId, entry);
-        return entry;
-      }
-      if (!inflightEventLoads.has(threadId)) return readNewEvents(threadId);
-    }
-  }
-
-  function readNewEvents(threadId: string): Promise<ThreadEventCacheEntry> {
-    const run = (async (): Promise<ThreadEventCacheEntry> => {
-      const entry: ThreadEventCacheEntry = eventCache.get(threadId) ?? {
-        lastSeq: 0,
-        events: [],
-        providerThreadId: null,
-        stale: true,
-        reduced: null,
-      };
-      touchEventCache(threadId, entry);
-      entry.stale = false;
-
       for (;;) {
-        const raw = await bb.sdk.threads.events.list({
+        const rows = await bb.sdk.threads.events.list({
           threadId,
-          ...(entry.lastSeq > 0 ? { afterSeq: String(entry.lastSeq) } : {}),
-          limit: String(EVENT_PAGE_LIMIT),
+          ...(events.lastSeq > 0 ? { afterSeq: events.lastSeq } : {}),
+          limit: EVENT_PAGE_LIMIT,
           order: "asc",
           types: RELEVANT_EVENT_TYPES,
         });
-        const rows = normalizeEventRows(raw).filter(
-          (row) => row.sequence > entry.lastSeq,
-        );
-        if (rows.length === 0) break;
-
-        entry.lastSeq = rows[rows.length - 1]!.sequence;
-        entry.providerThreadId ??= extractProviderThreadId(rows);
-        const relevant = rows.filter(isSubagentEvent);
-        if (relevant.length > 0) {
-          entry.events.push(...relevant);
-          entry.reduced = null;
-        }
-        if (entry.events.length > MAX_CACHED_EVENTS_PER_THREAD) {
-          entry.events = entry.events.slice(-MAX_CACHED_EVENTS_PER_THREAD);
-        }
-        if (rows.length < EVENT_PAGE_LIMIT) break;
+        const last = rows.at(-1);
+        if (!last) return;
+        for (const row of rows) events.reducer.apply(row);
+        events.reduced = null;
+        events.lastSeq = last.seq;
+        events.providerThreadId ??= extractProviderThreadId(rows);
+        if (rows.length < EVENT_PAGE_LIMIT) return;
       }
-
-      return entry;
-    })();
-
-    const tracked = run
-      .catch((err: unknown) => {
-        const entry = eventCache.get(threadId);
-        if (entry) entry.stale = true;
-        throw err;
-      })
-      .finally(() => {
-        if (inflightEventLoads.get(threadId) === tracked) {
-          inflightEventLoads.delete(threadId);
-        }
-      });
-    inflightEventLoads.set(threadId, tracked);
-    return tracked;
+    } catch (err) {
+      events.stale = true;
+      throw err;
+    }
   }
 
-  async function resolveThreadContext(threadId: string): Promise<{
-    providerId: string | null;
-    hostId: string | null;
-    hostKind: HostProviderKind | null;
-    providerThreadId: string | null;
-    parentActive: boolean;
-    bbReduced: ReducedBbEvents;
+  /** The thread's events as of this call, read once for all who ask at a time. */
+  async function loadThreadEvents(threadId: string): Promise<ThreadEvents> {
+    const events = cachedEvents(threadId);
+    // A read under way may have started before the event this call is about.
+    await events.reading;
+    if (events.stale) {
+      events.reading ??= readNewEvents(threadId, events).finally(() => {
+        events.reading = null;
+      });
+      await events.reading;
+    }
+    return events;
+  }
+
+  async function readThread(threadId: string): Promise<{
+    providerId: string;
+    parentThreadActive: boolean;
+    source: HostSource | null;
+    reduced: ReducedThreadEvents;
   }> {
-    const thread = (await bb.sdk.threads.get({ threadId })) as {
-      providerId?: string | null;
-      environmentId?: string | null;
-      status?: string | null;
-    };
-    const providerId = thread.providerId ?? null;
-    const hostKind = mapProviderToHostKind(providerId);
-    const parentActive = thread.status === "active";
-
-    const [eventEntry, hostId] = await Promise.all([
+    const [thread, events] = await Promise.all([
+      bb.sdk.threads.get({ threadId }),
       loadThreadEvents(threadId),
-      hostKind ? resolveHostId(thread.environmentId ?? null) : Promise.resolve(null),
     ]);
-
+    const { providerId, environmentId, status } = thread;
+    const { providerThreadId } = events;
+    const providerKind = HOST_KIND_BY_PROVIDER[providerId];
     return {
       providerId,
-      hostId,
-      hostKind,
-      providerThreadId: eventEntry.providerThreadId,
-      parentActive,
-      bbReduced: (eventEntry.reduced ??= reduceBbEventsToSubagents(eventEntry.events)),
+      parentThreadActive: status === "active",
+      source:
+        providerKind && environmentId && providerThreadId
+          ? { environmentId, providerKind, providerThreadId }
+          : null,
+      reduced: (events.reduced ??= events.reducer.snapshot()),
     };
+  }
+
+  async function findHost({ environmentId }: HostSource): Promise<string> {
+    return (await bb.sdk.environments.get({ environmentId })).hostId;
+  }
+
+  /** Asks the host that has the files; without it bb's events have to do. */
+  async function askHost<T extends { warning: string | null }>(
+    source: HostSource | null,
+    ask: (source: HostSource, hostId: string) => Promise<T>,
+  ): Promise<{ answer: T | null; hostWarning: string | null }> {
+    if (!source) return { answer: null, hostWarning: null };
+    try {
+      const answer = await ask(source, await findHost(source));
+      return { answer, hostWarning: answer.warning };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return { answer: null, hostWarning: `Host data unavailable: ${reason}` };
+    }
+  }
+
+  /** Watching only makes updates prompt, so a host that is away is no error. */
+  async function startHostWatch(
+    threadId: string,
+    { hostId, source }: NonNullable<ThreadWatch["target"]>,
+  ): Promise<void> {
+    const { providerKind, providerThreadId } = source;
+    await hostClient
+      .call(
+        "watchHostThread",
+        { threadId, providerKind, providerThreadId },
+        { hostId },
+      )
+      .catch(() => undefined);
+  }
+
+  async function dropWatch(threadId: string): Promise<void> {
+    const watch = watches.get(threadId);
+    if (!watch) return;
+    watches.delete(threadId);
+    for (const lease of watch.viewers.values()) clearTimeout(lease);
+    if (!watch.target) return;
+    await hostClient
+      .call("unwatchHostThread", { threadId }, { hostId: watch.target.hostId })
+      .catch(() => undefined);
+  }
+
+  async function releaseViewer(threadId: string, viewerId: string): Promise<void> {
+    const watch = watches.get(threadId);
+    if (!watch) return;
+    clearTimeout(watch.viewers.get(viewerId));
+    watch.viewers.delete(viewerId);
+    if (watch.viewers.size === 0) await dropWatch(threadId);
   }
 
   bb.rpc.register(serverRpcContract, {
     listSubagents: async ({ threadId }, ctx) => {
-      const info = await resolveThreadContext(threadId);
-      const { bbReduced } = info;
-
-      let hostSummaries: SubagentSummary[] = [];
-      let hostTruncated = false;
-      let hostWarning: string | null = null;
-
-      if (info.hostKind && info.hostId && info.providerThreadId) {
-        try {
-          const hostRes = await hostClient.call(
+      const { providerId, parentThreadActive, source, reduced } =
+        await readThread(threadId);
+      const { answer, hostWarning } = await askHost(
+        source,
+        ({ providerKind, providerThreadId }, hostId) =>
+          hostClient.call(
             "listHostSubagents",
-            {
-              providerKind: info.hostKind,
-              providerThreadId: info.providerThreadId,
-              parentThreadActive: info.parentActive,
-            },
-            { hostId: info.hostId, signal: ctx.experimental_signal },
-          );
-          hostSummaries = hostRes.summaries;
-          hostTruncated = hostRes.truncated;
-          hostWarning = hostRes.warning;
-        } catch (err) {
-          hostWarning = `Host data unavailable: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-
-      const merged = mergeSummaries(bbReduced.summaries, hostSummaries);
+            { providerKind, providerThreadId, parentThreadActive },
+            { hostId, signal: ctx.experimental_signal },
+          ),
+      );
+      const merged = mergeSummaries(reduced.summaries, answer?.summaries ?? []);
       return {
         threadId,
-        providerId: info.providerId,
-        subagents: merged.subagents,
-        truncated: bbReduced.truncated || hostTruncated || merged.truncated,
+        providerId,
+        subagents: merged.items,
+        truncated:
+          reduced.truncated || merged.truncated || (answer?.truncated ?? false),
         hostWarning,
       };
     },
 
     getSubagentDetail: async ({ threadId, subagentId }, ctx) => {
-      const info = await resolveThreadContext(threadId);
-      const { bbReduced } = info;
-
-      let hostDetail: SubagentDetail | null = null;
-      let hostWarning: string | null = null;
-
-      if (info.hostKind && info.hostId && info.providerThreadId) {
-        try {
-          const hostRes = await hostClient.call(
+      const { parentThreadActive, source, reduced } = await readThread(threadId);
+      const { answer, hostWarning } = await askHost(
+        source,
+        ({ providerKind, providerThreadId }, hostId) =>
+          hostClient.call(
             "getHostSubagentDetail",
-            {
-              providerKind: info.hostKind,
-              providerThreadId: info.providerThreadId,
-              subagentId,
-              parentThreadActive: info.parentActive,
-            },
-            { hostId: info.hostId, signal: ctx.experimental_signal },
-          );
-          hostDetail = hostRes.detail;
-          hostWarning = hostRes.warning;
-        } catch (err) {
-          hostWarning = `Host data unavailable: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-
-      const detail = hostDetail ?? bbReduced.details.get(subagentId) ?? null;
+            { providerKind, providerThreadId, subagentId, parentThreadActive },
+            { hostId, signal: ctx.experimental_signal },
+          ),
+      );
       return {
         threadId,
-        detail,
+        detail: answer?.detail ?? reduced.details.get(subagentId) ?? null,
         hostWarning,
       };
     },
 
-    setThreadWatch: async ({ threadId, active, viewerId }, ctx) => {
-      const effectiveViewer = viewerId ?? "default";
-      const gen = bumpViewerGen(threadId, effectiveViewer);
-
+    setThreadWatch: async ({ threadId, active, viewerId }) => {
       if (!active) {
-        await releaseViewer(threadId, effectiveViewer, ctx.experimental_signal);
+        await releaseViewer(threadId, viewerId);
         return { ok: true };
       }
+      const watch: ThreadWatch = watches.get(threadId) ?? {
+        viewers: new Map(),
+        target: null,
+        refreshedAt: 0,
+      };
+      watches.set(threadId, watch);
+      clearTimeout(watch.viewers.get(viewerId));
+      const lease = setTimeout(
+        () => void releaseViewer(threadId, viewerId),
+        VIEWER_LEASE_MS,
+      );
+      lease.unref();
+      watch.viewers.set(viewerId, lease);
 
-      const info = await resolveThreadContext(threadId);
-      if (
-        disposed ||
-        ctx.experimental_signal.aborted ||
-        viewerGenerations.get(viewerGenKey(threadId, effectiveViewer)) !== gen
-      ) {
-        return { ok: true };
-      }
-
-      if (info.hostKind && info.hostId && info.providerThreadId) {
-        let rec = watchedThreads.get(threadId);
-        if (!rec) {
-          rec = {
-            hostId: info.hostId,
-            providerKind: info.hostKind,
-            providerThreadId: info.providerThreadId,
-            viewers: new Map(),
-          };
-          watchedThreads.set(threadId, rec);
-        } else {
-          rec.hostId = info.hostId;
-          rec.providerKind = info.hostKind;
-          rec.providerThreadId = info.providerThreadId;
-        }
-
-        const prevTimer = rec.viewers.get(effectiveViewer);
-        if (prevTimer) clearTimeout(prevTimer);
-        const expiryTimer = setTimeout(() => {
-          void releaseViewer(threadId, effectiveViewer);
-        }, SERVER_VIEWER_LEASE_MS);
-        expiryTimer.unref?.();
-        rec.viewers.set(effectiveViewer, expiryTimer);
-
-        try {
-          await hostClient.call(
-            "watchHostThread",
-            {
-              threadId,
-              providerKind: info.hostKind,
-              providerThreadId: info.providerThreadId,
-              ttlMs: 90_000,
-            },
-            { hostId: info.hostId, signal: ctx.experimental_signal },
-          );
-        } catch {
-          // non-fatal if host is offline
-        }
-      }
+      const { source } = await readThread(threadId);
+      if (!source) return { ok: true };
+      const target = { source, hostId: await findHost(source) };
+      // The last viewer may have left while the thread was read.
+      if (watches.get(threadId) !== watch) return { ok: true };
+      watch.target = target;
+      await startHostWatch(threadId, target);
       return { ok: true };
     },
   });
@@ -491,110 +331,44 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([`subagents:${threadId}`]);
   };
 
-  // Invalidate RPC queries when BB thread events advance
   bb.events.on("experimental_thread.events", ({ thread }) => {
-    const cached = eventCache.get(thread.id);
-    if (cached) cached.stale = true;
+    const events = eventsByThread.get(thread.id);
+    if (events) events.stale = true;
     notifyThreadChanged(thread.id);
-    // If this thread has an active host watch (e.g. agy or zcode just spawned a new subagent), refresh watch dirs (throttled)
-    const watched = watchedThreads.get(thread.id);
+
+    // A new subagent writes to a folder the host does not watch yet.
+    const watch = watches.get(thread.id);
     if (
-      watched &&
-      (watched.providerKind === "agy" || watched.providerKind === "zcode")
+      watch?.target &&
+      Date.now() - watch.refreshedAt >= WATCH_REFRESH_MIN_INTERVAL_MS
     ) {
-      const now = Date.now();
-      const lastRefresh = lastWatchRefreshAt.get(thread.id) ?? 0;
-      if (
-        !inflightWatchRefreshes.has(thread.id) &&
-        now - lastRefresh >= WATCH_REFRESH_MIN_INTERVAL_MS
-      ) {
-        lastWatchRefreshAt.set(thread.id, now);
-        inflightWatchRefreshes.add(thread.id);
-        void hostClient
-          .call(
-            "watchHostThread",
-            {
-              threadId: thread.id,
-              providerKind: watched.providerKind,
-              providerThreadId: watched.providerThreadId,
-              ttlMs: 90_000,
-            },
-            { hostId: watched.hostId },
-          )
-          .catch(() => undefined)
-          .finally(() => {
-            inflightWatchRefreshes.delete(thread.id);
-          });
-      }
+      watch.refreshedAt = Date.now();
+      void startHostWatch(thread.id, watch.target);
     }
   });
 
-  // Invalidate RPC queries when host file watcher detects subagent log updates
-  const unsubHostSignal = hostClient.experimental_onSignal(
+  const unsubscribeSignal = hostClient.experimental_onSignal(
     "changed",
-    ({ payload }) => {
-      notifyThreadChanged(payload.threadId);
+    ({ payload }) => notifyThreadChanged(payload.threadId),
+  );
+
+  // A worker that restarts has forgotten its watches.
+  const unsubscribeWorkerExit = hostClient.experimental_onWorkerExit(
+    ({ hostId }) => {
+      for (const [threadId, { target }] of watches) {
+        if (target?.hostId === hostId) void startHostWatch(threadId, target);
+      }
     },
   );
 
-  // Re-establish watches only for threads that still have live non-expired viewers
-  const unsubWorkerExit = hostClient.experimental_onWorkerExit(({ hostId }) => {
-    for (const [threadId, rec] of watchedThreads.entries()) {
-      if (rec.hostId !== hostId || rec.viewers.size === 0) continue;
-      void hostClient
-        .call(
-          "watchHostThread",
-          {
-            threadId,
-            providerKind: rec.providerKind,
-            providerThreadId: rec.providerThreadId,
-            ttlMs: 90_000,
-          },
-          { hostId },
-        )
-        .catch(() => undefined);
-    }
-  });
-
   bb.events.on("thread.deleted", ({ thread }) => {
-    eventCache.delete(thread.id);
-    lastWatchRefreshAt.delete(thread.id);
-    inflightWatchRefreshes.delete(thread.id);
-    const rec = watchedThreads.get(thread.id);
-    if (rec) {
-      for (const timer of rec.viewers.values()) clearTimeout(timer);
-      rec.viewers.clear();
-      watchedThreads.delete(thread.id);
-      void hostClient
-        .call("unwatchHostThread", { threadId: thread.id }, { hostId: rec.hostId })
-        .catch(() => undefined);
-    }
+    eventsByThread.delete(thread.id);
+    void dropWatch(thread.id);
   });
 
   bb.onDispose(async () => {
-    disposed = true;
-    unsubHostSignal();
-    unsubWorkerExit();
-    const toUnwatch = Array.from(watchedThreads.entries());
-    for (const [, rec] of toUnwatch) {
-      for (const timer of rec.viewers.values()) clearTimeout(timer);
-      rec.viewers.clear();
-    }
-    watchedThreads.clear();
-    lastWatchRefreshAt.clear();
-    inflightWatchRefreshes.clear();
-    viewerGenerations.clear();
-    eventCache.clear();
-    inflightEventLoads.clear();
-    hostIdByEnvCache.clear();
-    await Promise.allSettled(
-      toUnwatch.map(([threadId, rec]) =>
-        hostClient.call(
-          "unwatchHostThread",
-          { threadId },
-          { hostId: rec.hostId },
-        ),
-      ),
-    );
+    unsubscribeSignal();
+    unsubscribeWorkerExit();
+    await Promise.all([...watches.keys()].map(dropWatch));
   });
 }

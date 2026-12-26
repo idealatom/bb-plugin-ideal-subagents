@@ -1,12 +1,6 @@
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   LIMITS,
@@ -14,14 +8,24 @@ import {
   sortChildSubagents,
   sortSubagents,
   truncateChars,
-  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentStep,
   type SubagentSummary,
-  type SubagentTokens,
   type SubagentToolCall,
 } from "../types.js";
+import {
+  Clipper,
+  asCount,
+  asString,
+  elapsedMs,
+  emptyList,
+  isConfinedPath,
+  parseRecord,
+  parseRecords,
+  statusFromFileAge,
+  type HostListResult,
+} from "./shared.js";
 
 export interface AgyAdapterOptions {
   brainRoot?: string;
@@ -34,80 +38,30 @@ const TASK_LOG_URI_RE = /Task logs are available at:\s*(file:\/\/[^\s\r\n]+)/iu;
 const WORKFLOW_AGENT_LINE_RE =
   /^-\s+\[agent:([^\]]+)\]\s+(.+?):\s+(done|running|failed|error)\s+\(([0-9a-f-]{8,64})\)(?::\s*(.*))?$/iu;
 
-export function resolveAgyBrainRoot(override?: string): string {
-  if (override && override.trim() !== "") return resolve(override);
-  const envRoot = process.env["AGY_APP_DATA_DIR"]?.trim();
-  if (envRoot) return resolve(join(envRoot, "brain"));
-  return resolve(join(homedir(), ".gemini", "antigravity-cli", "brain"));
+function agyBrainRoot(): string {
+  const configured = process.env["AGY_APP_DATA_DIR"]?.trim();
+  return configured
+    ? resolve(configured, "brain")
+    : join(homedir(), ".gemini", "antigravity-cli", "brain");
 }
 
-function isLexicallyInside(root: string, candidate: string): boolean {
-  const rel = relative(resolve(root), resolve(candidate));
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
-/**
- * Confines `candidate` strictly beneath `root` after resolving symlinks.
- * Returns `false` if `root` does not exist, if `candidate` is a broken symlink,
- * or if the canonical path escapes `realpathSync(root)`.
- */
-function isConfinedRealPath(
-  root: string,
-  candidate: string,
-  allowMissingLeaf = false,
-): boolean {
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(resolve(root));
-  } catch {
-    return false;
-  }
-
-  const resolvedCandidate = resolve(candidate);
-  if (!isLexicallyInside(resolve(root), resolvedCandidate)) {
-    return false;
-  }
-
-  try {
-    const realCandidate = realpathSync(resolvedCandidate);
-    return isLexicallyInside(realRoot, realCandidate);
-  } catch {
-    if (!allowMissingLeaf) return false;
-    // Walk up to nearest existing ancestor and verify its realpath stays inside realRoot
-    let cur = dirname(resolvedCandidate);
-    while (cur !== dirname(cur)) {
-      if (existsSync(cur)) {
-        try {
-          const realAncestor = realpathSync(cur);
-          return (
-            realAncestor === realRoot ||
-            isLexicallyInside(realRoot, realAncestor)
-          );
-        } catch {
-          return false;
-        }
-      }
-      cur = dirname(cur);
-    }
-    return false;
-  }
+function transcriptPath(brainRoot: string, conversationId: string): string {
+  return join(
+    brainRoot,
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
 }
 
 function resolveConfinedFileUri(root: string, uri: string): string | null {
-  if (!uri.startsWith("file://")) return null;
   try {
-    const filePath = resolve(fileURLToPath(uri));
-    if (!isConfinedRealPath(root, filePath, false)) return null;
-    return realpathSync(filePath);
+    const filePath = fileURLToPath(uri);
+    return isConfinedPath(root, filePath) ? filePath : null;
   } catch {
     return null;
   }
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 function unquoteAgyArg(value: unknown): string | null {
@@ -179,54 +133,28 @@ function extractMessageArg(args: Record<string, unknown> | undefined): {
 }
 
 function summarizeMessageFirstLine(message: string): string {
-  for (const line of message.split(/\r?\n/u)) {
-    const clean = line.trim();
-    if (clean !== "") {
-      return truncateChars(clean, LIMITS.maxToolSummaryChars).value;
-    }
-  }
-  return "";
+  const [firstLine = ""] = message.trim().split(/\r?\n/u);
+  return truncateChars(firstLine.trim(), LIMITS.maxToolSummaryChars);
 }
 
 function loadFullTranscriptByStep(
   brainRoot: string,
   logPath: string,
-): Map<number, RawTranscriptLine> | null {
-  if (basename(logPath) !== "transcript.jsonl") return null;
-  const fullPath = resolve(join(dirname(logPath), "transcript_full.jsonl"));
-  const records = parseJsonlSafe(brainRoot, fullPath);
-  if (records.length === 0) return null;
-  const byStep = new Map<number, RawTranscriptLine>();
-  for (let i = 0; i < records.length; i++) {
-    const rec = records[i]!;
-    const key = typeof rec.step_index === "number" ? rec.step_index : i;
-    byStep.set(key, rec);
-  }
-  return byStep;
+): Map<number, RawTranscriptLine> {
+  const lines =
+    basename(logPath) === "transcript.jsonl"
+      ? readTranscript(brainRoot, join(dirname(logPath), "transcript_full.jsonl"))
+      : [];
+  return new Map(lines.map((line, i) => [line.step_index ?? i, line]));
 }
 
-function parseJsonlSafe(brainRoot: string, filePath: string): RawTranscriptLine[] {
-  if (!isConfinedRealPath(brainRoot, filePath, false)) return [];
-  let raw: string;
+function readTranscript(brainRoot: string, filePath: string): RawTranscriptLine[] {
+  if (!isConfinedPath(brainRoot, filePath)) return [];
   try {
-    raw = readFileSync(filePath, "utf8");
+    return parseRecords(readFileSync(filePath, "utf8")) as RawTranscriptLine[];
   } catch {
     return [];
   }
-  const records: RawTranscriptLine[] = [];
-  for (const line of raw.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (typeof parsed === "object" && parsed !== null) {
-        records.push(parsed as RawTranscriptLine);
-      }
-    } catch {
-      // Ignore malformed / concurrently flushed trailing line
-    }
-  }
-  return records;
 }
 
 interface CompletionMessage {
@@ -244,7 +172,7 @@ function readParentMessages(
   const candidateDirs = [msgDir, join(msgDir, "undelivered")];
 
   for (const dir of candidateDirs) {
-    if (!isConfinedRealPath(brainRoot, dir, false)) continue;
+    if (!isConfinedPath(brainRoot, dir)) continue;
     let files: string[];
     try {
       files = readdirSync(dir);
@@ -252,25 +180,22 @@ function readParentMessages(
       continue;
     }
     for (const name of files) {
+      const path = join(dir, name);
       if (!name.endsWith(".json") || name === "read.json") continue;
-      const p = join(dir, name);
-      if (!isConfinedRealPath(brainRoot, p, false)) continue;
+      if (!isConfinedPath(brainRoot, path)) continue;
+      let json: string;
       try {
-        const data = asRecord(JSON.parse(readFileSync(p, "utf8")));
-        if (!data) continue;
-        const sender = typeof data.sender === "string" ? data.sender : null;
-        if (!sender) continue;
-        const timestamp = typeof data.timestamp === "string" ? data.timestamp : null;
-        const content = typeof data.content === "string" ? data.content : null;
-        const prev = result.get(sender);
-        if (
-          !prev ||
-          (timestamp && (!prev.timestamp || timestamp > prev.timestamp))
-        ) {
-          result.set(sender, { timestamp, content });
-        }
+        json = readFileSync(path, "utf8");
       } catch {
-        // ignore corrupted message file
+        continue;
+      }
+      const message = parseRecord(json);
+      const sender = asString(message?.sender);
+      if (!sender) continue;
+      const timestamp = asString(message?.timestamp);
+      const known = result.get(sender);
+      if (!known || (timestamp && timestamp > (known.timestamp ?? ""))) {
+        result.set(sender, { timestamp, content: asString(message?.content) });
       }
     }
   }
@@ -306,22 +231,12 @@ function extractCreatedSubagentJson(content: string): {
   conversationId: string;
   logAbsoluteUri: string | null;
 } | null {
-  const braceStart = content.indexOf("{");
-  const braceEnd = content.lastIndexOf("}");
-  if (braceStart === -1 || braceEnd <= braceStart) return null;
-  const candidate = content.slice(braceStart, braceEnd + 1);
-  try {
-    const parsed = asRecord(JSON.parse(candidate));
-    if (!parsed) return null;
-    const cid =
-      typeof parsed.conversationId === "string" ? parsed.conversationId : null;
-    if (!cid || !SAFE_ID_RE.test(cid)) return null;
-    const uri =
-      typeof parsed.logAbsoluteUri === "string" ? parsed.logAbsoluteUri : null;
-    return { conversationId: cid, logAbsoluteUri: uri };
-  } catch {
-    return null;
-  }
+  const created = parseRecord(
+    content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1),
+  );
+  const conversationId = asString(created?.conversationId);
+  if (!conversationId || !SAFE_ID_RE.test(conversationId)) return null;
+  return { conversationId, logAbsoluteUri: asString(created?.logAbsoluteUri) };
 }
 
 function discoverCallsInTranscript(
@@ -383,31 +298,19 @@ function discoverCallsInTranscript(
           const created = extractCreatedSubagentJson(out.content);
           if (!created || seenIds.has(created.conversationId)) continue;
 
-          const defaultLogPath = resolve(
-            join(
-              brainRoot,
-              created.conversationId,
-              ".system_generated",
-              "logs",
-              "transcript.jsonl",
-            ),
+          const defaultLogPath = transcriptPath(
+            brainRoot,
+            created.conversationId,
           );
-          let logPath: string | null = null;
-          if (created.logAbsoluteUri !== null) {
-            logPath = resolveConfinedFileUri(brainRoot, created.logAbsoluteUri);
-            if (logPath === null) {
-              usedGenericIndices.add(gIdx);
-              break;
-            }
-          } else if (isConfinedRealPath(brainRoot, defaultLogPath, true)) {
-            logPath = defaultLogPath;
-          }
-          if (logPath === null) {
-            usedGenericIndices.add(gIdx);
-            break;
-          }
-
+          const logPath =
+            created.logAbsoluteUri !== null
+              ? resolveConfinedFileUri(brainRoot, created.logAbsoluteUri)
+              : isConfinedPath(brainRoot, defaultLogPath, { mayBeMissing: true })
+                ? defaultLogPath
+                : null;
           usedGenericIndices.add(gIdx);
+          if (logPath === null) break;
+
           seenIds.add(created.conversationId);
           discovered.push({
             kind: "subagent",
@@ -479,12 +382,12 @@ function summarizeAgyToolArgs(args: Record<string, unknown> | undefined): string
     "url",
   ]) {
     const val = unquoteAgyArg(args[key]);
-    if (val) return truncateChars(val, LIMITS.maxToolSummaryChars).value;
+    if (val) return truncateChars(val, LIMITS.maxToolSummaryChars);
   }
   const entries = Object.entries(args)
     .slice(0, 3)
     .map(([k, v]) => `${k}=${unquoteAgyArg(v) ?? String(v)}`);
-  return truncateChars(entries.join(", "), LIMITS.maxToolSummaryChars).value;
+  return truncateChars(entries.join(", "), LIMITS.maxToolSummaryChars);
 }
 
 function stripGenericHeader(content: string): string {
@@ -501,11 +404,10 @@ function stripGenericHeader(content: string): string {
 }
 
 function parseGenericDurationMs(content: string): number | null {
-  const created = /Created At:\s*([^\r\n]+)/u.exec(content)?.[1];
-  const completed = /Completed At:\s*([^\r\n]+)/u.exec(content)?.[1];
-  if (!created || !completed) return null;
-  const diff = Date.parse(completed) - Date.parse(created);
-  return Number.isFinite(diff) && diff >= 0 ? Math.round(diff) : null;
+  return elapsedMs(
+    /Created At:\s*([^\r\n]+)/u.exec(content)?.[1] ?? null,
+    /Completed At:\s*([^\r\n]+)/u.exec(content)?.[1] ?? null,
+  );
 }
 
 function buildSubagentDetailFromTranscript(
@@ -515,22 +417,19 @@ function buildSubagentDetailFromTranscript(
   parentThreadActive: boolean,
   depth: number,
   visited: Set<string>,
-): { detail: SubagentDetail; nestedCalls: DiscoveredCall[]; watchPaths: string[] } {
-  const lines = parseJsonlSafe(brainRoot, call.logPath);
+): { detail: SubagentDetail; watchPaths: string[] } {
+  const lines = readTranscript(brainRoot, call.logPath);
   const steps: SubagentStep[] = [];
-  let truncated = false;
+  const clip = new Clipper();
   let model: string | null = call.requestedModel;
-  let totalInput = 0;
-  let totalOutput = 0;
-  let totalCacheRead = 0;
+  const tokens = { input: 0, output: 0, cacheRead: 0 };
   let hasTokens = false;
   let turnIndex = 1;
   let seenAssistantReply = false;
   let finalOutput: string | null = null;
   let calledSendMessage = false;
   let lastSentMessage: string | null = null;
-  let fullTranscriptByStep: Map<number, RawTranscriptLine> | null | undefined =
-    undefined;
+  let fullTranscriptByStep: Map<number, RawTranscriptLine> | null = null;
   let lastTimestamp: string | null = call.startedAt;
   let latestActivity: string | null = null;
   let lastPlannerHadTools = false;
@@ -549,35 +448,25 @@ function buildSubagentDetailFromTranscript(
     if (rec.type !== "PLANNER_RESPONSE") continue;
 
     if (rec.model) model = rec.model;
-    if (typeof rec.input_tokens === "number" && Number.isFinite(rec.input_tokens)) {
-      totalInput += Math.max(0, Math.round(rec.input_tokens));
-      hasTokens = true;
-    }
-    if (typeof rec.output_tokens === "number" && Number.isFinite(rec.output_tokens)) {
-      totalOutput += Math.max(0, Math.round(rec.output_tokens));
-      hasTokens = true;
-    }
-    if (
-      typeof rec.cache_read_tokens === "number" &&
-      Number.isFinite(rec.cache_read_tokens)
-    ) {
-      totalCacheRead += Math.max(0, Math.round(rec.cache_read_tokens));
+    for (const [field, value] of [
+      ["input", asCount(rec.input_tokens)],
+      ["output", asCount(rec.output_tokens)],
+      ["cacheRead", asCount(rec.cache_read_tokens)],
+    ] as const) {
+      if (value === null) continue;
+      tokens[field] += value;
       hasTokens = true;
     }
 
-    let thinking: string | null = null;
-    if (typeof rec.thinking === "string" && rec.thinking.trim() !== "") {
-      const b = truncateText(rec.thinking.trim(), LIMITS.maxThinkingBytes);
-      thinking = b.value;
-      if (b.truncated) truncated = true;
+    let thinking = asString(rec.thinking);
+    if (thinking) {
+      thinking = clip.text(thinking.trim(), LIMITS.maxThinkingBytes);
       latestActivity = "Thinking…";
     }
 
-    let text: string | null = null;
-    if (typeof rec.content === "string" && rec.content.trim() !== "") {
-      const b = truncateText(rec.content.trim(), LIMITS.maxPromptOrOutputBytes);
-      text = b.value;
-      if (b.truncated) truncated = true;
+    let text = asString(rec.content);
+    if (text) {
+      text = clip.text(text.trim(), LIMITS.maxPromptOrOutputBytes);
       finalOutput = text;
       seenAssistantReply = true;
       latestActivity = "Responding…";
@@ -614,9 +503,7 @@ function buildSubagentDetailFromTranscript(
         durationMs = parseGenericDurationMs(outRec.content);
         const cleaned = stripGenericHeader(outRec.content);
         if (cleaned !== "") {
-          const b = truncateText(cleaned, LIMITS.maxToolOutputBytes);
-          outputPreview = b.value;
-          if (b.truncated) truncated = true;
+          outputPreview = clip.text(cleaned, LIMITS.maxToolOutputBytes);
         }
       }
 
@@ -624,11 +511,12 @@ function buildSubagentDetailFromTranscript(
         calledSendMessage = true;
         let { text: sentMsg, looksTruncated } = extractMessageArg(tc?.args);
         if (toolCallsTruncated || looksTruncated) {
-          if (fullTranscriptByStep === undefined) {
-            fullTranscriptByStep = loadFullTranscriptByStep(brainRoot, call.logPath);
-          }
-          const stepKey = typeof rec.step_index === "number" ? rec.step_index : i;
-          const fullCall = fullTranscriptByStep?.get(stepKey)?.tool_calls?.[t];
+          fullTranscriptByStep ??= loadFullTranscriptByStep(
+            brainRoot,
+            call.logPath,
+          );
+          const fullStep = fullTranscriptByStep.get(rec.step_index ?? i);
+          const fullCall = fullStep?.tool_calls?.[t];
           const fullExtracted = extractMessageArg(fullCall?.args);
           if (fullExtracted.text) {
             sentMsg = fullExtracted.text;
@@ -639,9 +527,7 @@ function buildSubagentDetailFromTranscript(
           const firstLine = summarizeMessageFirstLine(sentMsg);
           if (firstLine) summary = firstLine;
           if (outStatus !== "failed") {
-            const b = truncateText(sentMsg, LIMITS.maxToolOutputBytes);
-            outputPreview = b.value;
-            if (b.truncated) truncated = true;
+            outputPreview = clip.text(sentMsg, LIMITS.maxToolOutputBytes);
           }
         }
       }
@@ -700,9 +586,7 @@ function buildSubagentDetailFromTranscript(
         ? sentReport
         : null;
   if (preferredReport) {
-    const b = truncateText(preferredReport, LIMITS.maxPromptOrOutputBytes);
-    finalOutput = b.value;
-    if (b.truncated) truncated = true;
+    finalOutput = clip.text(preferredReport, LIMITS.maxPromptOrOutputBytes);
   }
 
   // Nested subagents & workflows spawned by this subagent (depth < maxNestingDepth)
@@ -759,80 +643,54 @@ function buildSubagentDetailFromTranscript(
   ) {
     status = "completed";
   } else if (!parentThreadActive) {
-    let recentlyModified = false;
-    try {
-      const mtime = statSync(call.logPath).mtimeMs;
-      recentlyModified = Date.now() - mtime < 120_000;
-    } catch {
-      recentlyModified = false;
-    }
-    status = recentlyModified ? "running" : steps.length > 0 ? "completed" : "unknown";
+    status = statusFromFileAge(call.logPath);
+    if (status === "completed" && steps.length === 0) status = "unknown";
   }
 
   const finishedAt =
     status === "completed" || status === "failed"
       ? completionMsg?.timestamp ?? lastTimestamp
       : null;
-  let durationMs: number | null = null;
-  if (call.startedAt && finishedAt) {
-    const diff = Date.parse(finishedAt) - Date.parse(call.startedAt);
-    if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-  }
 
   if (status === "completed") latestActivity = "Completed";
   if (status === "failed") latestActivity = "Failed";
   const toolCallCount = steps.reduce((acc, s) => acc + s.toolCalls.length, 0);
-  const cappedSteps = capList(steps, LIMITS.maxSteps, true);
-  const cappedChildren = capList(
-    sortChildSubagents(childSummaries),
-    LIMITS.maxChildren,
-    false,
-  );
-  if (cappedSteps.truncated || cappedChildren.truncated) truncated = true;
-
-  let boundedPrompt: string | null = null;
-  if (call.prompt) {
-    const b = truncateText(call.prompt, LIMITS.maxPromptOrOutputBytes);
-    boundedPrompt = b.value;
-    if (b.truncated) truncated = true;
-  }
-
-  const tokens: SubagentTokens | null = hasTokens
-    ? { input: totalInput, output: totalOutput, cacheRead: totalCacheRead }
-    : null;
 
   const summary: SubagentSummary = {
     id: call.conversationId,
     parentId: call.parentId,
     source: "agy",
     kind: "subagent",
-    title: truncateChars(call.role, 200).value,
+    title: truncateChars(call.role, LIMITS.maxTitleChars),
     subagentType: call.typeName,
     model,
     status,
     startedAt: call.startedAt,
     finishedAt,
-    durationMs,
+    durationMs: elapsedMs(call.startedAt, finishedAt),
     stepCount: steps.length,
     toolCallCount,
     childCount: childSummaries.length,
     runningChildCount: childSummaries.filter((c) => c.status === "running").length,
     latestActivity: latestActivity
-      ? truncateChars(latestActivity, 160).value
+      ? truncateChars(latestActivity, LIMITS.maxActivityChars)
       : null,
-    tokens,
+    tokens: hasTokens ? tokens : null,
   };
 
   return {
     detail: {
       summary,
-      prompt: boundedPrompt,
+      prompt:
+        call.prompt && clip.text(call.prompt, LIMITS.maxPromptOrOutputBytes),
       finalOutput,
-      steps: cappedSteps.items,
-      children: cappedChildren.items,
-      truncated,
+      steps: clip.list(steps, LIMITS.maxSteps, true),
+      children: clip.list(
+        sortChildSubagents(childSummaries),
+        LIMITS.maxChildren,
+      ),
+      truncated: clip.truncated,
     },
-    nestedCalls,
     watchPaths,
   };
 }
@@ -857,16 +715,16 @@ function buildWorkflowDetail(
 } {
   let rawLog = "";
   try {
-    if (isConfinedRealPath(brainRoot, call.taskLogPath, false)) {
+    if (isConfinedPath(brainRoot, call.taskLogPath)) {
       rawLog = readFileSync(call.taskLogPath, "utf8");
     }
   } catch {
-    rawLog = "";
+    // The log appears with the workflow's first line.
   }
 
   const steps: SubagentStep[] = [];
   const workers = new Map<string, ParsedWorkflowWorker>();
-  let truncated = false;
+  const clip = new Clipper();
   let finalOutput: string | null = null;
   let latestActivity: string | null = null;
   let hasFailedLine = false;
@@ -920,8 +778,6 @@ function buildWorkflowDetail(
 
     const cleanLine = trimmed.replace(/^-\s+/u, "");
     latestActivity = cleanLine;
-    const bounded = truncateText(cleanLine, LIMITS.maxThinkingBytes);
-    if (bounded.truncated) truncated = true;
     steps.push({
       index: steps.length + 1,
       turnIndex: 1,
@@ -929,45 +785,28 @@ function buildWorkflowDetail(
       status: hasFailedLine ? "failed" : "completed",
       model: null,
       thinking: null,
-      text: bounded.value,
+      text: clip.text(cleanLine, LIMITS.maxThinkingBytes),
       toolCalls: [],
     });
   }
 
-  if (outputSectionLines && outputSectionLines.length > 0) {
-    const b = truncateText(
-      outputSectionLines.join("\n").trim(),
-      LIMITS.maxPromptOrOutputBytes,
-    );
-    finalOutput = b.value;
-    if (b.truncated) truncated = true;
-  } else if (completionMsg?.content) {
-    const b = truncateText(
-      completionMsg.content.trim(),
-      LIMITS.maxPromptOrOutputBytes,
-    );
-    finalOutput = b.value;
-    if (b.truncated) truncated = true;
+  const report = outputSectionLines?.length
+    ? outputSectionLines.join("\n")
+    : completionMsg?.content;
+  if (report) {
+    finalOutput = clip.text(report.trim(), LIMITS.maxPromptOrOutputBytes);
   }
 
   const childSummaries: SubagentSummary[] = [];
   for (const w of workers.values()) {
-    const workerLog = resolve(
-      join(
-        brainRoot,
-        w.conversationId,
-        ".system_generated",
-        "logs",
-        "transcript.jsonl",
-      ),
-    );
-    if (!isConfinedRealPath(brainRoot, workerLog, true)) continue;
+    const workerLog = transcriptPath(brainRoot, w.conversationId);
+    if (!isConfinedPath(brainRoot, workerLog, { mayBeMissing: true })) continue;
     childSummaries.push({
       id: w.conversationId,
       parentId: call.id,
       source: "agy",
       kind: "subagent",
-      title: truncateChars(w.title, 200).value,
+      title: truncateChars(w.title, LIMITS.maxTitleChars),
       subagentType: w.agentType,
       model: null,
       status: w.status,
@@ -995,52 +834,32 @@ function buildWorkflowDetail(
   } else if (completionMsg || finalOutput !== null) {
     status = "completed";
   } else if (!parentThreadActive) {
-    let recentlyModified = false;
-    try {
-      const mtime = statSync(call.taskLogPath).mtimeMs;
-      recentlyModified = Date.now() - mtime < 120_000;
-    } catch {
-      recentlyModified = false;
-    }
-    status = recentlyModified ? "running" : "completed";
+    status = statusFromFileAge(call.taskLogPath);
   }
 
   const finishedAt =
     status === "completed" || status === "failed"
       ? completionMsg?.timestamp ?? null
       : null;
-  let durationMs: number | null = null;
-  if (call.startedAt && finishedAt) {
-    const diff = Date.parse(finishedAt) - Date.parse(call.startedAt);
-    if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-  }
-
-  const cappedSteps = capList(steps, LIMITS.maxSteps, true);
-  const cappedChildren = capList(
-    sortChildSubagents(childSummaries),
-    LIMITS.maxChildren,
-    false,
-  );
-  if (cappedSteps.truncated || cappedChildren.truncated) truncated = true;
 
   const summary: SubagentSummary = {
     id: call.id,
     parentId: call.parentId,
     source: "agy",
     kind: "workflow",
-    title: truncateChars(call.description, 200).value,
+    title: truncateChars(call.description, LIMITS.maxTitleChars),
     subagentType: "workflow",
     model: null,
     status,
     startedAt: call.startedAt,
     finishedAt,
-    durationMs,
+    durationMs: elapsedMs(call.startedAt, finishedAt),
     stepCount: steps.length,
     toolCallCount: 0,
     childCount: childSummaries.length,
     runningChildCount: runningChildren,
     latestActivity: latestActivity
-      ? truncateChars(latestActivity, 160).value
+      ? truncateChars(latestActivity, LIMITS.maxActivityChars)
       : status === "completed"
         ? "Completed"
         : status === "failed"
@@ -1054,41 +873,29 @@ function buildWorkflowDetail(
       summary,
       prompt: call.scriptPath ? `Workflow script: ${call.scriptPath}` : null,
       finalOutput,
-      steps: cappedSteps.items,
-      children: cappedChildren.items,
-      truncated,
+      steps: clip.list(steps, LIMITS.maxSteps, true),
+      children: clip.list(
+        sortChildSubagents(childSummaries),
+        LIMITS.maxChildren,
+      ),
+      truncated: clip.truncated,
     },
     workers,
     watchPaths: [call.taskLogPath],
   };
 }
 
-export interface AgyListResult {
-  summaries: SubagentSummary[];
-  truncated: boolean;
-  watchPaths: string[];
-  warning: string | null;
-}
-
 export async function listAgySubagents(
   providerThreadId: string,
-  opts: AgyAdapterOptions = {},
-): Promise<AgyListResult> {
-  if (!SAFE_ID_RE.test(providerThreadId)) {
-    return { summaries: [], truncated: false, watchPaths: [], warning: null };
-  }
-  const brainRoot = resolveAgyBrainRoot(opts.brainRoot);
-  const parentTranscript = resolve(
-    join(brainRoot, providerThreadId, ".system_generated", "logs", "transcript.jsonl"),
-  );
-  if (!isConfinedRealPath(brainRoot, parentTranscript, false)) {
-    return { summaries: [], truncated: false, watchPaths: [], warning: null };
-  }
+  { brainRoot = agyBrainRoot(), parentThreadActive = false }: AgyAdapterOptions = {},
+): Promise<HostListResult> {
+  if (!SAFE_ID_RE.test(providerThreadId)) return emptyList();
+  const parentTranscript = transcriptPath(brainRoot, providerThreadId);
+  if (!isConfinedPath(brainRoot, parentTranscript)) return emptyList();
 
-  const parentLines = parseJsonlSafe(brainRoot, parentTranscript);
+  const parentLines = readTranscript(brainRoot, parentTranscript);
   const calls = discoverCallsInTranscript(brainRoot, null, parentLines);
   const messages = readParentMessages(brainRoot, providerThreadId);
-  const parentActive = opts.parentThreadActive ?? false;
 
   const watchPaths = new Set<string>([
     parentTranscript,
@@ -1103,7 +910,7 @@ export async function listAgySubagents(
         brainRoot,
         call,
         messages.get(call.conversationId),
-        parentActive,
+        parentThreadActive,
         1,
         rootVisited,
       );
@@ -1114,15 +921,14 @@ export async function listAgySubagents(
         brainRoot,
         call,
         messages.get(call.taskId),
-        parentActive,
+        parentThreadActive,
       );
       summaries.push(built.detail.summary);
       for (const wp of built.watchPaths) watchPaths.add(wp);
     }
   }
 
-  const sorted = sortSubagents(summaries);
-  const capped = capList(sorted, LIMITS.maxTopLevel, false);
+  const capped = capList(sortSubagents(summaries), LIMITS.maxTopLevel);
   return {
     summaries: capped.items,
     truncated: capped.truncated,
@@ -1134,21 +940,13 @@ export async function listAgySubagents(
 export async function getAgySubagentDetail(
   providerThreadId: string,
   subagentId: string,
-  opts: AgyAdapterOptions = {},
+  { brainRoot = agyBrainRoot(), parentThreadActive = false }: AgyAdapterOptions = {},
 ): Promise<SubagentDetail | null> {
   if (!SAFE_ID_RE.test(providerThreadId)) return null;
-  const brainRoot = resolveAgyBrainRoot(opts.brainRoot);
-  const parentTranscript = resolve(
-    join(brainRoot, providerThreadId, ".system_generated", "logs", "transcript.jsonl"),
-  );
-  if (!isConfinedRealPath(brainRoot, parentTranscript, false)) {
-    return null;
-  }
-
-  const parentLines = parseJsonlSafe(brainRoot, parentTranscript);
+  const parentTranscript = transcriptPath(brainRoot, providerThreadId);
+  const parentLines = readTranscript(brainRoot, parentTranscript);
   const calls = discoverCallsInTranscript(brainRoot, null, parentLines);
   const messages = readParentMessages(brainRoot, providerThreadId);
-  const parentActive = opts.parentThreadActive ?? false;
 
   const buildWorkerDetail = (
     workflowId: string,
@@ -1157,16 +955,8 @@ export async function getAgySubagentDetail(
     depth: number,
     visited: Set<string>,
   ) => {
-    const workerLog = resolve(
-      join(
-        brainRoot,
-        worker.conversationId,
-        ".system_generated",
-        "logs",
-        "transcript.jsonl",
-      ),
-    );
-    if (!isConfinedRealPath(brainRoot, workerLog, false)) return null;
+    const workerLog = transcriptPath(brainRoot, worker.conversationId);
+    if (!isConfinedPath(brainRoot, workerLog)) return null;
     const workerCall: DiscoveredSubagentCall = {
       kind: "subagent",
       conversationId: worker.conversationId,
@@ -1184,7 +974,7 @@ export async function getAgySubagentDetail(
       worker.status === "completed"
         ? { timestamp: null, content: worker.outputPreview }
         : undefined,
-      parentActive,
+      parentThreadActive,
       depth,
       visited,
     );
@@ -1207,7 +997,7 @@ export async function getAgySubagentDetail(
           brainRoot,
           call,
           msgs.get(call.conversationId),
-          parentActive,
+          parentThreadActive,
           depth,
           visited,
         ).detail;
@@ -1217,7 +1007,7 @@ export async function getAgySubagentDetail(
           brainRoot,
           call,
           msgs.get(call.taskId),
-          parentActive,
+          parentThreadActive,
         ).detail;
       }
     }
@@ -1229,7 +1019,7 @@ export async function getAgySubagentDetail(
           brainRoot,
           call,
           msgs.get(call.taskId),
-          parentActive,
+          parentThreadActive,
         );
         const directWorker = built.workers.get(subagentId);
         if (directWorker) {
@@ -1245,17 +1035,10 @@ export async function getAgySubagentDetail(
         // Depth-3 drill-down inside any workflow worker's own nested subagents
         if (depth + 1 < LIMITS.maxNestingDepth) {
           for (const worker of built.workers.values()) {
-            const workerLog = resolve(
-              join(
-                brainRoot,
-                worker.conversationId,
-                ".system_generated",
-                "logs",
-                "transcript.jsonl",
-              ),
+            const workerLines = readTranscript(
+              brainRoot,
+              transcriptPath(brainRoot, worker.conversationId),
             );
-            if (!isConfinedRealPath(brainRoot, workerLog, false)) continue;
-            const workerLines = parseJsonlSafe(brainRoot, workerLog);
             const workerNested = discoverCallsInTranscript(
               brainRoot,
               worker.conversationId,
@@ -1276,7 +1059,7 @@ export async function getAgySubagentDetail(
         }
       } else if (depth < LIMITS.maxNestingDepth) {
         if (visited.has(call.conversationId)) continue;
-        const childLines = parseJsonlSafe(brainRoot, call.logPath);
+        const childLines = readTranscript(brainRoot, call.logPath);
         const nested = discoverCallsInTranscript(
           brainRoot,
           call.conversationId,

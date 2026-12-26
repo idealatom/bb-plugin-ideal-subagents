@@ -1,8 +1,7 @@
-import { existsSync, statSync } from "node:fs";
-import { basename, dirname, relative } from "node:path";
+import { statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import {
   experimental_defineHostEntry,
-  type ExperimentalHostWatchEvent,
   type ExperimentalHostWatchSubscription,
 } from "@get-bb/plugin-sdk/host";
 import {
@@ -24,125 +23,102 @@ import {
 } from "./src/adapters/host-opencode.js";
 import {
   getZcodeSubagentDetail,
-  getZcodeWatchPaths,
   listZcodeSubagents,
 } from "./src/adapters/host-zcode.js";
+import type {
+  HostDetailResult,
+  HostListResult,
+} from "./src/adapters/shared.js";
+import type { SubagentDetail } from "./src/types.js";
 
-const DEFAULT_WATCH_TTL_MS = 90_000;
+interface ReadOptions {
+  parentThreadActive?: boolean;
+}
 
-interface ActiveThreadWatch {
-  dirKey: string;
+interface HostAdapter {
+  list(providerThreadId: string, options: ReadOptions): Promise<HostListResult>;
+  detail(
+    providerThreadId: string,
+    subagentId: string,
+    options: ReadOptions,
+  ): Promise<HostDetailResult>;
+  /** Whether a changed file can belong to the thread; without it, any can. */
+  concerns?(path: string, providerThreadId: string): boolean;
+}
+
+function withoutWarning(
+  read: (
+    ...args: Parameters<HostAdapter["detail"]>
+  ) => Promise<SubagentDetail | null>,
+): HostAdapter["detail"] {
+  return async (...args) => ({ detail: await read(...args), warning: null });
+}
+
+const ADAPTERS: Record<HostProviderKind, HostAdapter> = {
+  agy: {
+    list: listAgySubagents,
+    detail: withoutWarning(getAgySubagentDetail),
+  },
+  opencode: {
+    list: (threadId) => listOpenCodeSubagents(threadId),
+    detail: (threadId, id) => getOpenCodeSubagentDetail(threadId, id),
+    concerns: (path) => basename(path).startsWith("opencode.db"),
+  },
+  "kimi-code": {
+    list: listKimiSubagents,
+    detail: withoutWarning(getKimiSubagentDetail),
+  },
+  zcode: {
+    list: listZcodeSubagents,
+    detail: withoutWarning(getZcodeSubagentDetail),
+    // Until the thread has a folder, the one all threads share is watched.
+    concerns: (path, threadId) => path.split(/[\\/]/u).includes(threadId),
+  },
+};
+
+const MAX_WATCHED_DIRS = 32;
+/** The server renews a watch while someone looks at the thread. */
+const WATCH_TTL_MS = 90_000;
+
+interface ThreadWatch {
+  dirs: string[];
   subscriptions: ExperimentalHostWatchSubscription[];
-  timer: ReturnType<typeof setTimeout>;
+  expiry: ReturnType<typeof setTimeout>;
 }
 
-const activeWatches = new Map<string, ActiveThreadWatch>();
-const watchGenerations = new Map<string, number>();
-let hostDisposed = false;
+const watches = new Map<string, ThreadWatch>();
+/** Latest request per thread; one still setting up gives way to a newer one. */
+const requests = new Map<string, number>();
 
-function bumpGeneration(threadId: string): number {
-  const next = (watchGenerations.get(threadId) ?? 0) + 1;
-  watchGenerations.set(threadId, next);
-  return next;
+function nextRequest(threadId: string): number {
+  const request = (requests.get(threadId) ?? 0) + 1;
+  requests.set(threadId, request);
+  return request;
 }
 
-async function clearThreadWatch(threadId: string): Promise<boolean> {
-  const existing = activeWatches.get(threadId);
-  if (!existing) return false;
-  activeWatches.delete(threadId);
-  clearTimeout(existing.timer);
-  await Promise.allSettled(existing.subscriptions.map((s) => s.dispose()));
+async function unsubscribe(
+  subscriptions: readonly ExperimentalHostWatchSubscription[],
+): Promise<void> {
+  await Promise.allSettled(subscriptions.map((item) => item.dispose()));
+}
+
+async function stopWatch(threadId: string): Promise<boolean> {
+  const watch = watches.get(threadId);
+  if (!watch) return false;
+  watches.delete(threadId);
+  clearTimeout(watch.expiry);
+  await unsubscribe(watch.subscriptions);
   return true;
 }
 
-async function clearAllWatches(): Promise<void> {
-  hostDisposed = true;
-  for (const threadId of watchGenerations.keys()) {
-    bumpGeneration(threadId);
-  }
-  const ids = Array.from(activeWatches.keys());
-  await Promise.allSettled(ids.map((id) => clearThreadWatch(id)));
-  watchGenerations.clear();
-}
-
-function resolveWatchDirectories(paths: readonly string[]): string[] {
-  const dirs = new Set<string>();
-  for (const p of paths) {
-    if (!p) continue;
-    try {
-      if (existsSync(p)) {
-        const st = statSync(p);
-        dirs.add(st.isDirectory() ? p : dirname(p));
-      } else {
-        const parent = dirname(p);
-        if (existsSync(parent)) dirs.add(parent);
-      }
-    } catch {
-      // ignore unreachable path
-    }
-  }
-  return Array.from(dirs).sort().slice(0, 32);
-}
-
-async function collectWatchPaths(
-  providerKind: HostProviderKind,
-  providerThreadId: string,
-): Promise<string[]> {
-  if (providerKind === "agy") {
-    const res = await listAgySubagents(providerThreadId, {
-      parentThreadActive: true,
-    });
-    return res.watchPaths;
-  }
-  if (providerKind === "opencode") {
-    const res = await listOpenCodeSubagents(providerThreadId);
-    return res.watchPaths;
-  }
-  if (providerKind === "zcode") {
-    return getZcodeWatchPaths(providerThreadId);
-  }
-  const res = await listKimiSubagents(providerThreadId, {
-    parentThreadActive: true,
-  });
-  return res.watchPaths;
-}
-
-function isZcodeChangeForThread(
-  changePath: string,
-  rootPath: string,
-  providerThreadId: string,
-): boolean {
-  const rel = changePath.startsWith(rootPath)
-    ? relative(rootPath, changePath)
-    : changePath;
-  const normalized = rel.replace(/\\/gu, "/").replace(/^\/+/u, "");
-  return (
-    normalized === providerThreadId ||
-    normalized.startsWith(`${providerThreadId}/`) ||
-    normalized.includes(`/${providerThreadId}/`) ||
-    normalized.endsWith(`/${providerThreadId}`)
-  );
-}
-
-function shouldEmitWatchEvent(
-  providerKind: HostProviderKind,
-  event: ExperimentalHostWatchEvent,
-  rootPath: string,
-  providerThreadId: string,
-): boolean {
-  if (event.kind === "watch-error") return false;
-  if (event.kind === "rescan-required") return true;
-  if (providerKind === "opencode") {
-    return event.changes.some((c) =>
-      basename(c.path).startsWith("opencode.db"),
-    );
-  }
-  if (providerKind === "zcode" && basename(rootPath) !== providerThreadId) {
-    return event.changes.some((c) =>
-      isZcodeChangeForThread(c.path, rootPath, providerThreadId),
-    );
-  }
-  return event.changes.length > 0;
+/** Folders to watch for these paths: a file's own, or where it will appear. */
+function foldersOf(paths: readonly string[]): string[] {
+  const isFolder = (path: string) =>
+    statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const folders = paths
+    .map((path) => (isFolder(path) ? path : dirname(path)))
+    .filter(isFolder);
+  return [...new Set(folders)].sort().slice(0, MAX_WATCHED_DIRS);
 }
 
 export default experimental_defineHostEntry({
@@ -154,43 +130,10 @@ export default experimental_defineHostEntry({
       providerThreadId,
       parentThreadActive,
     }) => {
-      hostDisposed = false;
-      if (providerKind === "agy") {
-        const res = await listAgySubagents(providerThreadId, {
-          parentThreadActive,
-        });
-        return {
-          summaries: res.summaries,
-          truncated: res.truncated,
-          warning: res.warning,
-        };
-      }
-      if (providerKind === "opencode") {
-        const res = await listOpenCodeSubagents(providerThreadId);
-        return {
-          summaries: res.summaries,
-          truncated: res.truncated,
-          warning: res.warning,
-        };
-      }
-      if (providerKind === "zcode") {
-        const res = await listZcodeSubagents(providerThreadId, {
-          parentThreadActive,
-        });
-        return {
-          summaries: res.summaries,
-          truncated: res.truncated,
-          warning: res.warning,
-        };
-      }
-      const res = await listKimiSubagents(providerThreadId, {
-        parentThreadActive,
-      });
-      return {
-        summaries: res.summaries,
-        truncated: res.truncated,
-        warning: res.warning,
-      };
+      const { summaries, truncated, warning } = await ADAPTERS[
+        providerKind
+      ].list(providerThreadId, { parentThreadActive });
+      return { summaries, truncated, warning };
     },
 
     getHostSubagentDetail: async ({
@@ -198,133 +141,80 @@ export default experimental_defineHostEntry({
       providerThreadId,
       subagentId,
       parentThreadActive,
-    }) => {
-      hostDisposed = false;
-      if (providerKind === "agy") {
-        const detail = await getAgySubagentDetail(providerThreadId, subagentId, {
-          parentThreadActive,
-        });
-        return { detail, warning: null };
-      }
-      if (providerKind === "opencode") {
-        return getOpenCodeSubagentDetail(providerThreadId, subagentId);
-      }
-      if (providerKind === "zcode") {
-        const detail = await getZcodeSubagentDetail(
-          providerThreadId,
-          subagentId,
-          { parentThreadActive },
-        );
-        return { detail, warning: null };
-      }
-      const detail = await getKimiSubagentDetail(providerThreadId, subagentId, {
+    }) =>
+      ADAPTERS[providerKind].detail(providerThreadId, subagentId, {
         parentThreadActive,
-      });
-      return { detail, warning: null };
-    },
+      }),
 
     watchHostThread: async (
-      { threadId, providerKind, providerThreadId, ttlMs },
+      { threadId, providerKind, providerThreadId },
       context,
     ) => {
-      hostDisposed = false;
-      const gen = bumpGeneration(threadId);
-      const isCancelled = () =>
-        hostDisposed ||
+      const request = nextRequest(threadId);
+      const superseded = () =>
         context.signal.aborted ||
         context.lifecycle.signal.aborted ||
-        watchGenerations.get(threadId) !== gen;
+        requests.get(threadId) !== request;
 
-      const rawPaths = await collectWatchPaths(providerKind, providerThreadId);
-      if (isCancelled()) return { watching: false };
+      const adapter = ADAPTERS[providerKind];
+      const { watchPaths } = await adapter.list(providerThreadId, {});
+      if (superseded()) return { watching: false };
 
-      const dirs = resolveWatchDirectories(rawPaths);
-      if (dirs.length === 0) {
-        await clearThreadWatch(threadId);
-        return { watching: false };
-      }
-
-      const dirKey = dirs.join("\0");
-      const effectiveTtl = ttlMs ?? DEFAULT_WATCH_TTL_MS;
-      const existing = activeWatches.get(threadId);
-
-      // If already watching the exact same directory set, just refresh the TTL timer
-      if (existing && existing.dirKey === dirKey) {
-        clearTimeout(existing.timer);
-        existing.timer = setTimeout(() => {
-          if (watchGenerations.get(threadId) === gen) {
-            void clearThreadWatch(threadId);
-          }
-        }, effectiveTtl);
-        existing.timer.unref?.();
+      const dirs = foldersOf(watchPaths);
+      const current = watches.get(threadId);
+      if (current?.dirs.join("\0") === dirs.join("\0")) {
+        current.expiry.refresh();
         return { watching: true };
       }
-
-      await clearThreadWatch(threadId);
-      if (isCancelled()) return { watching: false };
+      await stopWatch(threadId);
 
       const subscriptions: ExperimentalHostWatchSubscription[] = [];
       for (const rootPath of dirs) {
-        if (isCancelled()) break;
+        if (superseded()) break;
         try {
-          const sub = await context.experimental_watch(
-            {
-              rootPath,
-              debounceMs: 300,
-              maxWaitMs: 1500,
-            },
+          const subscription = await context.experimental_watch(
+            { rootPath, debounceMs: 300, maxWaitMs: 1500 },
             async (event) => {
-              if (
-                hostDisposed ||
-                !shouldEmitWatchEvent(
-                  providerKind,
-                  event,
-                  rootPath,
-                  providerThreadId,
-                )
-              ) {
-                return;
-              }
-              try {
-                await context.experimental_emitSignal("changed", { threadId });
-              } catch {
-                // ignore signal errors during shutdown
-              }
+              const relevant =
+                event.kind === "rescan-required" ||
+                (event.kind === "changed" &&
+                  event.changes.some(
+                    ({ path }) =>
+                      adapter.concerns?.(
+                        resolve(rootPath, path),
+                        providerThreadId,
+                      ) ?? true,
+                  ));
+              if (!relevant) return;
+              // Fails only while the worker shuts down.
+              await context
+                .experimental_emitSignal("changed", { threadId })
+                .catch(() => undefined);
             },
           );
-          if (isCancelled()) {
-            await sub.dispose().catch(() => undefined);
-            break;
-          }
-          subscriptions.push(sub);
+          subscriptions.push(subscription);
         } catch {
-          // ignore watch registration failure on individual path
+          // The folder went away; the others still report.
         }
       }
-
-      if (isCancelled() || subscriptions.length === 0) {
-        await Promise.allSettled(subscriptions.map((s) => s.dispose()));
+      if (superseded() || subscriptions.length === 0) {
+        await unsubscribe(subscriptions);
         return { watching: false };
       }
 
-      const timer = setTimeout(() => {
-        if (watchGenerations.get(threadId) === gen) {
-          void clearThreadWatch(threadId);
-        }
-      }, effectiveTtl);
-      timer.unref?.();
-
-      activeWatches.set(threadId, { dirKey, subscriptions, timer });
+      const expiry = setTimeout(() => void stopWatch(threadId), WATCH_TTL_MS);
+      expiry.unref();
+      watches.set(threadId, { dirs, subscriptions, expiry });
       return { watching: true };
     },
 
     unwatchHostThread: async ({ threadId }) => {
-      bumpGeneration(threadId);
-      const removed = await clearThreadWatch(threadId);
-      return { removed };
+      nextRequest(threadId);
+      return { removed: await stopWatch(threadId) };
     },
   },
   dispose: async () => {
-    await clearAllWatches();
+    requests.clear();
+    await Promise.all([...watches.keys()].map(stopWatch));
   },
 });

@@ -1,200 +1,119 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   LIMITS,
   capList,
   sortChildSubagents,
   sortSubagents,
   truncateChars,
-  truncateText,
   type SubagentDetail,
   type SubagentStatus,
   type SubagentStep,
   type SubagentSummary,
-  type SubagentTokens,
-  type SubagentToolCall,
   type SubagentToolCallStatus,
 } from "../types.js";
+import {
+  Clipper,
+  asCount,
+  asNumber,
+  asRecord,
+  asString,
+  elapsedMs,
+  emptyList,
+  parseRecord,
+  toIso,
+  type HostDetailResult,
+  type HostListResult,
+} from "./shared.js";
 
 export interface OpenCodeAdapterOptions {
   dbPath?: string;
 }
 
-export interface OpenCodeListResult {
-  summaries: SubagentSummary[];
-  truncated: boolean;
-  watchPaths: string[];
-  warning: string | null;
-}
-
-export interface OpenCodeDetailResult {
-  detail: SubagentDetail | null;
-  warning: string | null;
-}
-
-interface SqliteStatementLike {
-  all(...params: unknown[]): Array<Record<string, unknown>>;
-  get(...params: unknown[]): Record<string, unknown> | undefined;
-}
-
-interface SqliteDatabaseLike {
-  exec?(sql: string): void;
-  prepare(sql: string): SqliteStatementLike;
-  close(): void;
-}
-
-type DatabaseSyncCtor = new (
-  location: string,
-  options?: { readOnly?: boolean },
-) => SqliteDatabaseLike;
-
-let cachedSqliteCtor: DatabaseSyncCtor | null | undefined = undefined;
-
-async function getDatabaseSyncCtor(): Promise<DatabaseSyncCtor | null> {
-  if (cachedSqliteCtor !== undefined) return cachedSqliteCtor;
-  try {
-    const mod = (await import("node:sqlite")) as {
-      DatabaseSync?: DatabaseSyncCtor;
-    };
-    cachedSqliteCtor = mod.DatabaseSync ?? null;
-  } catch {
-    cachedSqliteCtor = null;
-  }
-  return cachedSqliteCtor;
-}
-
-export function resolveOpenCodeDbPath(override?: string): string | null {
-  if (override && override.trim() !== "") return resolve(override);
-  const candidates: string[] = [];
-  const xdg = process.env["XDG_DATA_HOME"]?.trim();
-  if (xdg) candidates.push(join(xdg, "opencode", "opencode.db"));
-  candidates.push(join(homedir(), ".local", "share", "opencode", "opencode.db"));
-  candidates.push(
-    join(homedir(), "Library", "Application Support", "opencode", "opencode.db"),
-  );
-  const localAppData = process.env["LOCALAPPDATA"]?.trim();
-  if (localAppData) candidates.push(join(localAppData, "opencode", "opencode.db"));
-  const appData = process.env["APPDATA"]?.trim();
-  if (appData) candidates.push(join(appData, "opencode", "opencode.db"));
-
-  for (const p of candidates) {
-    if (existsSync(p)) return resolve(p);
+function findDatabase(): string | null {
+  const {
+    XDG_DATA_HOME: xdg,
+    LOCALAPPDATA: localAppData,
+    APPDATA: appData,
+  } = process.env;
+  const dataDirs = [
+    xdg,
+    join(homedir(), ".local", "share"),
+    join(homedir(), "Library", "Application Support"),
+    localAppData,
+    appData,
+  ];
+  for (const dir of dataDirs) {
+    const path = dir?.trim() && join(dir.trim(), "opencode", "opencode.db");
+    if (path && existsSync(path)) return path;
   }
   return null;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : null;
-}
-
-function asStr(v: unknown): string | null {
-  return typeof v === "string" && v.trim() !== "" ? v : null;
-}
-
-function asNum(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
-
-function msToIso(ms: unknown): string | null {
-  const n = asNum(ms);
-  if (n === null || n <= 0) return null;
-  const normalized = n < 1e11 ? n * 1000 : n;
-  return new Date(normalized).toISOString();
-}
-
-interface OpenCodeSessionRow {
-  id: string;
-  parent_id: string | null;
-  title: string | null;
-  agent: string | null;
-  model: string | null;
-  tokens_input: number | null;
-  tokens_output: number | null;
-  tokens_cache_read: number | null;
-  time_created: number | null;
-  time_updated: number | null;
-  time_busy: number | null;
-  time_idle: number | null;
-}
-
-interface SchemaTables {
-  sessionTable: "session_v2" | "session";
-  partTable: "session_part" | "part";
+interface SessionStore {
+  db: DatabaseSync;
+  sessionTable: string;
   sessionCols: Set<string>;
+  partTable: string;
   partCols: Set<string>;
 }
 
-function detectSchema(db: SqliteDatabaseLike): SchemaTables | null {
-  const rows = db
-    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
-    .all();
-  const names = new Set(rows.map((r) => String(r.name ?? "")));
-  if (names.has("session_v2") && names.has("session_part")) {
-    const sCols = new Set(
+/** OpenCode renamed its tables once and adds columns between versions. */
+function openStore(db: DatabaseSync): SessionStore | null {
+  const columnsOf = (table: string) =>
+    new Set(
       db
-        .prepare(`PRAGMA table_info(session_v2)`)
+        .prepare(`PRAGMA table_info(${table})`)
         .all()
-        .map((c) => String(c.name ?? "")),
+        .map((column) => String(column.name)),
     );
-    const pCols = new Set(
-      db
-        .prepare(`PRAGMA table_info(session_part)`)
-        .all()
-        .map((c) => String(c.name ?? "")),
-    );
-    if (sCols.has("id") && sCols.has("parent_id") && pCols.has("session_id") && pCols.has("data")) {
-      return {
-        sessionTable: "session_v2",
-        partTable: "session_part",
-        sessionCols: sCols,
-        partCols: pCols,
-      };
-    }
-  }
-  if (names.has("session") && names.has("part")) {
-    const sCols = new Set(
-      db
-        .prepare(`PRAGMA table_info(session)`)
-        .all()
-        .map((c) => String(c.name ?? "")),
-    );
-    const pCols = new Set(
-      db
-        .prepare(`PRAGMA table_info(part)`)
-        .all()
-        .map((c) => String(c.name ?? "")),
-    );
-    if (sCols.has("id") && sCols.has("parent_id") && pCols.has("session_id") && pCols.has("data")) {
-      return {
-        sessionTable: "session",
-        partTable: "part",
-        sessionCols: sCols,
-        partCols: pCols,
-      };
+  for (const [sessionTable, partTable] of [
+    ["session_v2", "session_part"],
+    ["session", "part"],
+  ] as const) {
+    const sessionCols = columnsOf(sessionTable);
+    const partCols = columnsOf(partTable);
+    if (
+      sessionCols.has("id") &&
+      sessionCols.has("parent_id") &&
+      partCols.has("session_id") &&
+      partCols.has("data")
+    ) {
+      return { db, sessionTable, sessionCols, partTable, partCols };
     }
   }
   return null;
 }
 
-function normalizeOpenCodeModel(raw: unknown): string | null {
-  const s = asStr(raw);
-  if (!s) return null;
-  if (s.startsWith("{")) {
-    try {
-      const parsed = asRecord(JSON.parse(s));
-      const id = asStr(parsed?.id) ?? asStr(parsed?.modelID);
-      if (id) return id;
-    } catch {
-      // fall through
-    }
+/** Runs `read` on the database, or says why it could not be read. */
+function readStore<T>(
+  dbPath: string,
+  read: (store: SessionStore) => T,
+): { value: T | null; warning: string | null } {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 1000;");
+    const store = openStore(db);
+    return { value: store && read(store), warning: null };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { value: null, warning: `Could not read OpenCode database: ${reason}` };
+  } finally {
+    db?.close();
   }
-  return s;
 }
 
-const DESIRED_SESSION_COLS = [
+/** Older versions store seconds, newer ones milliseconds. */
+function readTime(value: unknown): string | null {
+  const time = asNumber(value);
+  if (time === null || time <= 0) return null;
+  return toIso(time < 1e11 ? time * 1000 : time);
+}
+
+const SESSION_COLUMNS = [
   "id",
   "parent_id",
   "title",
@@ -209,526 +128,315 @@ const DESIRED_SESSION_COLS = [
   "time_idle",
 ] as const;
 
-function mapSessionRow(r: Record<string, unknown>): OpenCodeSessionRow | null {
-  const id = asStr(r.id);
-  if (!id) return null;
-  return {
-    id,
-    parent_id: asStr(r.parent_id),
-    title: asStr(r.title),
-    agent: asStr(r.agent),
-    model: normalizeOpenCodeModel(r.model),
-    tokens_input: asNum(r.tokens_input),
-    tokens_output: asNum(r.tokens_output),
-    tokens_cache_read: asNum(r.tokens_cache_read),
-    time_created: asNum(r.time_created),
-    time_updated: asNum(r.time_updated),
-    time_busy: asNum(r.time_busy),
-    time_idle: asNum(r.time_idle),
-  };
-}
+type SessionRow = Partial<Record<(typeof SESSION_COLUMNS)[number], unknown>> & {
+  id: string;
+};
 
-function sessionSelectCols(schema: SchemaTables): string {
-  return DESIRED_SESSION_COLS.filter((c) => schema.sessionCols.has(c)).join(", ");
-}
-
-function queryChildSessions(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
-  parentId: string,
-): OpenCodeSessionRow[] {
-  const cols = sessionSelectCols(schema);
-  const order = schema.sessionCols.has("time_created")
+function selectSessions(
+  { db, sessionTable, sessionCols }: SessionStore,
+  where: "id" | "parent_id",
+  value: string,
+): SessionRow[] {
+  const columns = SESSION_COLUMNS.filter((name) => sessionCols.has(name));
+  const order = sessionCols.has("time_created")
     ? "ORDER BY time_created DESC"
     : "";
-  const rows = db
+  return db
     .prepare(
-      `SELECT ${cols} FROM ${schema.sessionTable} WHERE parent_id = ? ${order}`,
+      `SELECT ${columns.join(", ")} FROM ${sessionTable} WHERE ${where} = ? ${order}`,
     )
-    .all(parentId);
-  return rows
-    .map(mapSessionRow)
-    .filter((r): r is OpenCodeSessionRow => r !== null);
+    .all(value) as SessionRow[];
 }
 
-function querySessionById(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
-  sessionId: string,
-): OpenCodeSessionRow | null {
-  const cols = sessionSelectCols(schema);
-  const row = db
-    .prepare(`SELECT ${cols} FROM ${schema.sessionTable} WHERE id = ?`)
-    .get(sessionId);
-  return row ? mapSessionRow(row) : null;
-}
-
-function queryPartStats(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
+function countParts(
+  { db, partTable, partCols }: SessionStore,
   sessionId: string,
 ): { stepCount: number; toolCallCount: number } {
-  const msgExpr = schema.partCols.has("message_id")
+  const steps = partCols.has("message_id")
     ? "COUNT(DISTINCT message_id)"
     : "COUNT(*)";
-  const toolExpr = schema.partCols.has("type")
+  const tools = partCols.has("type")
     ? "SUM(CASE WHEN type = 'tool' THEN 1 ELSE 0 END)"
     : "0";
   const row = db
     .prepare(
-      `SELECT ${msgExpr} AS stepCount, ${toolExpr} AS toolCallCount FROM ${schema.partTable} WHERE session_id = ?`,
+      `SELECT ${steps} AS steps, ${tools} AS tools FROM ${partTable} WHERE session_id = ?`,
     )
     .get(sessionId);
   return {
-    stepCount: Math.max(0, Math.round(asNum(row?.stepCount) ?? 0)),
-    toolCallCount: Math.max(0, Math.round(asNum(row?.toolCallCount) ?? 0)),
+    stepCount: asCount(row?.steps) ?? 0,
+    toolCallCount: asCount(row?.tools) ?? 0,
   };
 }
 
-function summarizeOpenCodeToolInput(input: unknown): string {
-  const rec = asRecord(input);
-  if (!rec) return "";
-  for (const key of ["path", "filePath", "command", "pattern", "query", "url", "id"]) {
-    const val = asStr(rec[key]);
-    if (val) return truncateChars(val, LIMITS.maxToolSummaryChars).value;
-  }
-  try {
-    return truncateChars(JSON.stringify(rec), LIMITS.maxToolSummaryChars).value;
-  } catch {
-    return "";
-  }
+function readModel(raw: unknown): string | null {
+  const model = asString(raw);
+  const config = model?.startsWith("{") ? parseRecord(model) : null;
+  return asString(config?.id) ?? asString(config?.modelID) ?? model;
 }
 
-function parseSessionParts(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
+function summarizeToolInput(raw: unknown): string {
+  const input = asRecord(raw);
+  if (!input) return "";
+  const keys = ["path", "filePath", "command", "pattern", "query", "url", "id"];
+  const key = keys.find((name) => asString(input[name]) !== null);
+  return truncateChars(
+    key ? String(input[key]) : JSON.stringify(input),
+    LIMITS.maxToolSummaryChars,
+  );
+}
+
+function readToolStatus(raw: unknown): SubagentToolCallStatus {
+  const status = asString(raw)?.toLowerCase();
+  if (status === "running" || status === "pending") return "running";
+  if (status === "error" || status === "failed") return "failed";
+  return "completed";
+}
+
+function readSteps(
+  { db, partTable, partCols }: SessionStore,
   sessionId: string,
   model: string | null,
+  clip: Clipper,
 ): {
   steps: SubagentStep[];
   finalOutput: string | null;
-  latestActivity: string | null;
-  toolCallCount: number;
-  truncated: boolean;
+  latestActivity: string;
 } {
-  const orderParts: string[] = [];
-  if (schema.partCols.has("time_created")) orderParts.push("time_created ASC");
-  if (schema.partCols.has("ordinal")) orderParts.push("ordinal ASC");
-  const orderClause =
-    orderParts.length > 0 ? `ORDER BY ${orderParts.join(", ")}` : "";
-
-  const partSelectCols = [
+  const has = (name: string) => partCols.has(name);
+  const columns = [
     "data",
-    ...(schema.partCols.has("message_id") ? ["message_id"] : []),
-    ...(schema.partCols.has("type") ? ["type"] : []),
-    ...(schema.partCols.has("call_id") ? ["call_id"] : []),
-    ...(schema.partCols.has("time_created") ? ["time_created"] : []),
-    ...(schema.partCols.has("time_updated") ? ["time_updated"] : []),
-  ].join(", ");
-
+    "message_id",
+    "type",
+    "call_id",
+    "time_created",
+    "time_updated",
+  ].filter(has);
+  const order = ["time_created", "ordinal"].filter(has);
   const rows = db
     .prepare(
-      `SELECT ${partSelectCols} FROM ${schema.partTable} WHERE session_id = ? ${orderClause}`,
+      `SELECT ${columns.join(", ")} FROM ${partTable} WHERE session_id = ?` +
+        (order.length > 0 ? ` ORDER BY ${order.join(", ")}` : ""),
     )
     .all(sessionId);
 
-  const steps: SubagentStep[] = [];
-  let finalOutput: string | null = null;
-  let latestActivity: string | null = null;
+  const steps = new Map<string, SubagentStep>();
   let toolCallCount = 0;
-  let truncated = false;
+  let finalOutput: string | null = null;
+  let latestActivity = "Running…";
 
-  const byMessage = new Map<string, SubagentStep>();
-  let messageOrder = 0;
-
-  const getOrCreateStep = (msgId: string, ts: string | null): SubagentStep => {
-    const existing = byMessage.get(msgId);
-    if (existing) return existing;
-    messageOrder += 1;
-    const step: SubagentStep = {
-      index: messageOrder,
+  for (const row of rows) {
+    const part = parseRecord(asString(row.data) ?? "");
+    if (!part) continue;
+    const messageId = asString(row.message_id) ?? `part-${steps.size + 1}`;
+    const step: SubagentStep = steps.get(messageId) ?? {
+      index: steps.size + 1,
       turnIndex: 1,
-      timestamp: ts,
+      timestamp: readTime(row.time_created),
       status: "completed",
       model,
       thinking: null,
       text: null,
       toolCalls: [],
     };
-    byMessage.set(msgId, step);
-    steps.push(step);
-    return step;
-  };
+    steps.set(messageId, step);
 
-  for (const row of rows) {
-    const rawData = typeof row.data === "string" ? row.data : null;
-    if (!rawData) continue;
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = asRecord(JSON.parse(rawData));
-    } catch {
-      continue;
-    }
-    if (!parsed) continue;
-
-    const partType = asStr(row.type) ?? asStr(parsed.type) ?? "";
-    const msgId = asStr(row.message_id) ?? `msg-${steps.length + 1}`;
-    const ts = msToIso(row.time_created);
-    const step = getOrCreateStep(msgId, ts);
-
-    if (partType === "reasoning") {
-      const text = asStr(parsed.text);
-      if (!text) continue;
-      const combined = step.thinking ? `${step.thinking}\n\n${text}` : text;
-      const b = truncateText(combined, LIMITS.maxThinkingBytes);
-      step.thinking = b.value;
-      if (b.truncated) truncated = true;
+    const type = asString(row.type) ?? asString(part.type);
+    const text = asString(part.text);
+    if (type === "reasoning" && text) {
+      step.thinking = clip.text(
+        [step.thinking, text].filter(Boolean).join("\n\n"),
+        LIMITS.maxThinkingBytes,
+      );
       latestActivity = "Thinking…";
-    } else if (partType === "text") {
-      const text = asStr(parsed.text);
-      if (!text) continue;
-      const combined = step.text ? `${step.text}\n\n${text}` : text;
-      const b = truncateText(combined, LIMITS.maxPromptOrOutputBytes);
-      step.text = b.value;
-      if (b.truncated) truncated = true;
+    } else if (type === "text" && text) {
+      step.text = clip.text(
+        [step.text, text].filter(Boolean).join("\n\n"),
+        LIMITS.maxPromptOrOutputBytes,
+      );
       finalOutput = step.text;
       latestActivity = "Responding…";
-    } else if (partType === "tool") {
-      const name = asStr(parsed.name) ?? "tool";
-      const state = asRecord(parsed.state);
-      const rawStatus = (asStr(state?.status) ?? "completed").toLowerCase();
-      const tcStatus: SubagentToolCallStatus =
-        rawStatus === "running" || rawStatus === "pending"
-          ? "running"
-          : rawStatus === "error" || rawStatus === "failed"
-            ? "failed"
-            : "completed";
-      const summary = summarizeOpenCodeToolInput(state?.input);
-      const outRaw =
-        asStr(state?.output) ??
-        asStr(state?.error) ??
-        (state?.output !== undefined && state?.output !== null
-          ? JSON.stringify(state.output)
-          : null);
-      let outputPreview: string | null = null;
-      if (outRaw) {
-        const b = truncateText(outRaw, LIMITS.maxToolOutputBytes);
-        outputPreview = b.value;
-        if (b.truncated) truncated = true;
-      }
-      let durationMs: number | null = null;
-      const created = asNum(row.time_created);
-      const updated = asNum(row.time_updated);
-      if (created !== null && updated !== null && updated >= created) {
-        durationMs = Math.round(updated - created);
-      }
-      const tc: SubagentToolCall = {
-        id: asStr(row.call_id) ?? asStr(parsed.id) ?? `tc-${toolCallCount + 1}`,
+    } else if (type === "tool") {
+      toolCallCount += 1;
+      const name = asString(part.name) ?? "tool";
+      const state = asRecord(part.state);
+      const status = readToolStatus(state?.status);
+      const summary = summarizeToolInput(state?.input);
+      const output =
+        asString(state?.output) ??
+        asString(state?.error) ??
+        (state?.output ? JSON.stringify(state.output) : null);
+      step.toolCalls.push({
+        id:
+          asString(row.call_id) ?? asString(part.id) ?? `tc-${toolCallCount}`,
         name,
         summary,
-        status: tcStatus,
-        durationMs,
-        outputPreview,
-      };
-      step.toolCalls.push(tc);
-      if (tcStatus === "running") step.status = "running";
-      toolCallCount += 1;
+        status,
+        durationMs: elapsedMs(
+          readTime(row.time_created),
+          readTime(row.time_updated),
+        ),
+        outputPreview: output && clip.text(output, LIMITS.maxToolOutputBytes),
+      });
+      if (status === "running") step.status = "running";
       latestActivity = summary ? `${name} ${summary}` : name;
     }
   }
-
-  return { steps, finalOutput, latestActivity, toolCallCount, truncated };
+  return { steps: [...steps.values()], finalOutput, latestActivity };
 }
 
-function sessionStatus(row: OpenCodeSessionRow): SubagentStatus {
-  if (row.time_busy !== null) {
-    if (row.time_idle === null || row.time_busy > row.time_idle) {
-      return "running";
-    }
-  }
-  return "completed";
+function sessionStatus(row: SessionRow): SubagentStatus {
+  const busy = asNumber(row.time_busy);
+  const idle = asNumber(row.time_idle);
+  return busy !== null && (idle === null || busy > idle)
+    ? "running"
+    : "completed";
 }
 
-function buildLightweightSummary(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
-  row: OpenCodeSessionRow,
+function selectChildren(
+  store: SessionStore,
+  sessionId: string,
+  depth: number,
+  ancestors: readonly string[],
+): SessionRow[] {
+  if (depth >= LIMITS.maxNestingDepth) return [];
+  return selectSessions(store, "parent_id", sessionId).filter(
+    ({ id }) => id !== sessionId && !ancestors.includes(id),
+  );
+}
+
+function summarizeSession(
+  store: SessionStore,
+  row: SessionRow,
   parentId: string | null,
   depth: number,
-  visited: Set<string>,
+  ancestors: readonly string[],
 ): SubagentSummary {
-  const stats = queryPartStats(db, schema, row.id);
-  const nextVisited = new Set(visited);
-  nextVisited.add(row.id);
-
-  const directChildren =
-    depth < LIMITS.maxNestingDepth
-      ? queryChildSessions(db, schema, row.id).filter(
-          (c) => !nextVisited.has(c.id),
-        )
-      : [];
-
+  const children = selectChildren(store, row.id, depth, ancestors);
   const status = sessionStatus(row);
-  const startedAt = msToIso(row.time_created);
-  const finishedAt = status === "completed" ? msToIso(row.time_updated) : null;
-  let durationMs: number | null = null;
-  if (startedAt && finishedAt) {
-    const diff = Date.parse(finishedAt) - Date.parse(startedAt);
-    if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-  }
-
-  const tokens: SubagentTokens | null =
-    row.tokens_input !== null ||
-    row.tokens_output !== null ||
-    row.tokens_cache_read !== null
-      ? {
-          input:
-            row.tokens_input !== null ? Math.max(0, Math.round(row.tokens_input)) : null,
-          output:
-            row.tokens_output !== null ? Math.max(0, Math.round(row.tokens_output)) : null,
-          cacheRead:
-            row.tokens_cache_read !== null
-              ? Math.max(0, Math.round(row.tokens_cache_read))
-              : null,
-        }
-      : null;
-
+  const startedAt = readTime(row.time_created);
+  const finishedAt = status === "completed" ? readTime(row.time_updated) : null;
+  const input = asCount(row.tokens_input);
+  const output = asCount(row.tokens_output);
+  const cacheRead = asCount(row.tokens_cache_read);
+  const agent = asString(row.agent);
   return {
     id: row.id,
     parentId,
     source: "opencode",
     kind: "subagent",
-    title: truncateChars(row.title ?? row.agent ?? "OpenCode subagent", 200).value,
-    subagentType: row.agent,
-    model: row.model,
+    title: truncateChars(
+      asString(row.title) ?? agent ?? "OpenCode subagent",
+      LIMITS.maxTitleChars,
+    ),
+    subagentType: agent,
+    model: readModel(row.model),
     status,
     startedAt,
     finishedAt,
-    durationMs,
-    stepCount: stats.stepCount,
-    toolCallCount: stats.toolCallCount,
-    childCount: directChildren.length,
-    runningChildCount: directChildren.filter((c) => sessionStatus(c) === "running")
-      .length,
+    durationMs: elapsedMs(startedAt, finishedAt),
+    ...countParts(store, row.id),
+    childCount: children.length,
+    runningChildCount: children.filter(
+      (child) => sessionStatus(child) === "running",
+    ).length,
     latestActivity: status === "completed" ? "Completed" : "Running…",
-    tokens,
+    tokens:
+      input === null && output === null && cacheRead === null
+        ? null
+        : { input, output, cacheRead },
   };
 }
 
-function isDescendantOf(
-  db: SqliteDatabaseLike,
-  schema: SchemaTables,
-  rootSessionId: string,
-  candidateId: string,
-): { row: OpenCodeSessionRow; directParentId: string | null; depth: number } | null {
-  const row = querySessionById(db, schema, candidateId);
-  if (!row || !row.parent_id) return null;
-
-  let curParent: string | null = row.parent_id;
-  const visited = new Set<string>([candidateId]);
-  let depth = 1;
-  while (curParent && depth <= LIMITS.maxNestingDepth) {
-    if (curParent === rootSessionId) {
-      return {
-        row,
-        directParentId: depth === 1 ? null : row.parent_id,
-        depth,
-      };
-    }
-    if (visited.has(curParent)) return null;
-    visited.add(curParent);
-    const parentRow = querySessionById(db, schema, curParent);
-    if (!parentRow) return null;
-    curParent = parentRow.parent_id;
-    depth += 1;
+/** Ids from the session up to the thread, or null if it is not under it. */
+function pathToThread(
+  store: SessionStore,
+  row: SessionRow,
+  threadId: string,
+): string[] | null {
+  const path = [row.id];
+  let parentId = asString(row.parent_id);
+  while (parentId !== null && path.length <= LIMITS.maxNestingDepth) {
+    if (path.includes(parentId)) return null;
+    path.push(parentId);
+    if (parentId === threadId) return path;
+    const [parent] = selectSessions(store, "id", parentId);
+    parentId = asString(parent?.parent_id);
   }
   return null;
 }
 
-function openReadOnlyDb(
-  Ctor: DatabaseSyncCtor,
-  dbPath: string,
-): SqliteDatabaseLike {
-  const db = new Ctor(dbPath, { readOnly: true });
-  try {
-    db.exec?.("PRAGMA busy_timeout = 1000;");
-  } catch {
-    // ignore pragma error on read-only DB if unsupported
+function readDetail(
+  store: SessionStore,
+  threadId: string,
+  subagentId: string,
+): SubagentDetail | null {
+  const [row] = selectSessions(store, "id", subagentId);
+  const path = row && pathToThread(store, row, threadId);
+  if (!path) return null;
+
+  const [, parentId, ...rest] = path;
+  const depth = path.length - 1;
+  const summary = summarizeSession(
+    store,
+    row,
+    rest.length > 0 ? parentId! : null,
+    depth,
+    path,
+  );
+  const clip = new Clipper();
+  const { steps, finalOutput, latestActivity } = readSteps(
+    store,
+    row.id,
+    summary.model,
+    clip,
+  );
+  if (summary.status === "running") {
+    summary.latestActivity = truncateChars(
+      latestActivity,
+      LIMITS.maxActivityChars,
+    );
   }
-  return db;
+  const children = selectChildren(store, row.id, depth, path).map((child) =>
+    summarizeSession(store, child, row.id, depth + 1, path),
+  );
+  return {
+    summary,
+    prompt: null,
+    finalOutput,
+    steps: clip.list(steps, LIMITS.maxSteps, true),
+    children: clip.list(sortChildSubagents(children), LIMITS.maxChildren),
+    truncated: clip.truncated,
+  };
 }
 
 export async function listOpenCodeSubagents(
   providerThreadId: string,
-  opts: OpenCodeAdapterOptions = {},
-): Promise<OpenCodeListResult> {
-  const dbPath = resolveOpenCodeDbPath(opts.dbPath);
-  if (!dbPath || !existsSync(dbPath)) {
-    return { summaries: [], truncated: false, watchPaths: [], warning: null };
-  }
-  const watchPaths = [dirname(dbPath)];
-  const Ctor = await getDatabaseSyncCtor();
-  if (!Ctor) {
-    return {
-      summaries: [],
-      truncated: false,
-      watchPaths,
-      warning: "OpenCode adapter requires Node.js built-in node:sqlite.",
-    };
-  }
-
-  let db: SqliteDatabaseLike | null = null;
-  try {
-    db = openReadOnlyDb(Ctor, dbPath);
-    const schema = detectSchema(db);
-    if (!schema) {
-      return { summaries: [], truncated: false, watchPaths, warning: null };
-    }
-    const topRows = queryChildSessions(db, schema, providerThreadId);
-    const rootVisited = new Set<string>([providerThreadId]);
-    const topSummaries = topRows.map((row) =>
-      buildLightweightSummary(db!, schema, row, null, 1, rootVisited),
-    );
-    const sorted = sortSubagents(topSummaries);
-    const capped = capList(sorted, LIMITS.maxTopLevel, false);
-    return {
-      summaries: capped.items,
-      truncated: capped.truncated,
-      watchPaths,
-      warning: null,
-    };
-  } catch (err) {
-    return {
-      summaries: [],
-      truncated: false,
-      watchPaths,
-      warning: `Could not read OpenCode database: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore close errors
-    }
-  }
+  { dbPath = findDatabase() ?? undefined }: OpenCodeAdapterOptions = {},
+): Promise<HostListResult> {
+  if (!dbPath || !existsSync(dbPath)) return emptyList();
+  const { value, warning } = readStore(dbPath, (store) =>
+    selectChildren(store, providerThreadId, 0, []).map((row) =>
+      summarizeSession(store, row, null, 1, [providerThreadId]),
+    ),
+  );
+  const capped = capList(sortSubagents(value ?? []), LIMITS.maxTopLevel);
+  return {
+    summaries: capped.items,
+    truncated: capped.truncated,
+    watchPaths: [dirname(dbPath)],
+    warning,
+  };
 }
 
 export async function getOpenCodeSubagentDetail(
   providerThreadId: string,
   subagentId: string,
-  opts: OpenCodeAdapterOptions = {},
-): Promise<OpenCodeDetailResult> {
-  const dbPath = resolveOpenCodeDbPath(opts.dbPath);
-  if (!dbPath || !existsSync(dbPath)) {
-    return { detail: null, warning: null };
-  }
-  const Ctor = await getDatabaseSyncCtor();
-  if (!Ctor) {
-    return {
-      detail: null,
-      warning: "OpenCode adapter requires Node.js built-in node:sqlite.",
-    };
-  }
-
-  let db: SqliteDatabaseLike | null = null;
-  try {
-    db = openReadOnlyDb(Ctor, dbPath);
-    const schema = detectSchema(db);
-    if (!schema) return { detail: null, warning: null };
-
-    const match = isDescendantOf(db, schema, providerThreadId, subagentId);
-    if (!match) return { detail: null, warning: null };
-
-    const { row, directParentId, depth } = match;
-    const parts = parseSessionParts(db, schema, row.id, row.model);
-    const visited = new Set<string>([providerThreadId, row.id]);
-    const directChildRows =
-      depth < LIMITS.maxNestingDepth
-        ? queryChildSessions(db, schema, row.id).filter((c) => !visited.has(c.id))
-        : [];
-    const childSummaries = directChildRows.map((childRow) =>
-      buildLightweightSummary(db!, schema, childRow, row.id, depth + 1, visited),
-    );
-
-    const status = sessionStatus(row);
-    const startedAt = msToIso(row.time_created);
-    const finishedAt = status === "completed" ? msToIso(row.time_updated) : null;
-    let durationMs: number | null = null;
-    if (startedAt && finishedAt) {
-      const diff = Date.parse(finishedAt) - Date.parse(startedAt);
-      if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-    }
-
-    const tokens: SubagentTokens | null =
-      row.tokens_input !== null ||
-      row.tokens_output !== null ||
-      row.tokens_cache_read !== null
-        ? {
-            input:
-              row.tokens_input !== null ? Math.max(0, Math.round(row.tokens_input)) : null,
-            output:
-              row.tokens_output !== null ? Math.max(0, Math.round(row.tokens_output)) : null,
-            cacheRead:
-              row.tokens_cache_read !== null
-                ? Math.max(0, Math.round(row.tokens_cache_read))
-                : null,
-          }
-        : null;
-
-    const summary: SubagentSummary = {
-      id: row.id,
-      parentId: directParentId,
-      source: "opencode",
-      kind: "subagent",
-      title: truncateChars(row.title ?? row.agent ?? "OpenCode subagent", 200).value,
-      subagentType: row.agent,
-      model: row.model,
-      status,
-      startedAt,
-      finishedAt,
-      durationMs,
-      stepCount: parts.steps.length,
-      toolCallCount: parts.toolCallCount,
-      childCount: childSummaries.length,
-      runningChildCount: childSummaries.filter((c) => c.status === "running").length,
-      latestActivity:
-        status === "completed"
-          ? "Completed"
-          : parts.latestActivity
-            ? truncateChars(parts.latestActivity, 160).value
-            : "Running…",
-      tokens,
-    };
-
-    const cappedSteps = capList(parts.steps, LIMITS.maxSteps, true);
-    const cappedChildren = capList(
-      sortChildSubagents(childSummaries),
-      LIMITS.maxChildren,
-      false,
-    );
-
-    return {
-      detail: {
-        summary,
-        prompt: null,
-        finalOutput: parts.finalOutput,
-        steps: cappedSteps.items,
-        children: cappedChildren.items,
-        truncated:
-          parts.truncated || cappedSteps.truncated || cappedChildren.truncated,
-      },
-      warning: null,
-    };
-  } catch (err) {
-    return {
-      detail: null,
-      warning: `Could not read OpenCode database: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore close errors
-    }
-  }
+  { dbPath = findDatabase() ?? undefined }: OpenCodeAdapterOptions = {},
+): Promise<HostDetailResult> {
+  if (!dbPath || !existsSync(dbPath)) return { detail: null, warning: null };
+  const { value, warning } = readStore(dbPath, (store) =>
+    readDetail(store, providerThreadId, subagentId),
+  );
+  return { detail: value, warning };
 }

@@ -7,6 +7,8 @@ export const LIMITS = {
   maxThinkingBytes: 16 * 1024,
   maxPromptOrOutputBytes: 32 * 1024,
   maxToolSummaryChars: 512,
+  maxTitleChars: 200,
+  maxActivityChars: 160,
   maxToolOutputBytes: 4 * 1024,
   maxNestingDepth: 3,
 } as const;
@@ -165,21 +167,11 @@ export function truncateText(
   };
 }
 
-export function truncateChars(
-  text: string,
-  maxChars: number,
-): { value: string; truncated: boolean } {
-  if (text.length <= maxChars) {
-    return { value: text, truncated: false };
-  }
-  if (maxChars <= 1) {
-    return { value: text.slice(0, Math.max(0, maxChars)), truncated: true };
-  }
+export function truncateChars(text: string, maxChars: number): string {
   const chars = Array.from(text);
-  if (chars.length <= maxChars) {
-    return { value: text, truncated: false };
-  }
-  return { value: chars.slice(0, maxChars - 1).join("") + "…", truncated: true };
+  return chars.length <= maxChars
+    ? text
+    : `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
 function timestampMs(iso: string | null): number {

@@ -63,7 +63,6 @@ export const hostContract = defineRpcContract({
         threadId: z.string().min(1),
         providerKind: hostProviderKindSchema,
         providerThreadId: z.string().min(1),
-        ttlMs: z.number().int().min(5_000).max(300_000).optional(),
       })
       .strict(),
     output: z.object({ watching: z.boolean() }).strict(),
@@ -112,7 +111,7 @@ export const serverRpcContract = defineRpcContract({
       .object({
         threadId: z.string().min(1),
         active: z.boolean(),
-        viewerId: z.string().min(1).optional(),
+        viewerId: z.string().min(1),
       })
       .strict(),
     output: z.object({ ok: z.boolean() }).strict(),

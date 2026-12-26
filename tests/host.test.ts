@@ -125,14 +125,13 @@ describe("host.ts entry", () => {
         threadId: "thr_watch_1",
         providerKind: "agy",
         providerThreadId: parentId,
-        ttlMs: 30_000,
       });
       expect(started.watching).toBe(true);
       expect(activeWatches.length).toBeGreaterThan(0);
 
       // Simulate native file change event
       await activeWatches[0]!.listener({
-        kind: "changes",
+        kind: "changed",
         changes: [{ path: "transcript.jsonl", type: "update" }],
       });
 
@@ -263,14 +262,14 @@ describe("host.ts entry", () => {
 
       // Change in another thread must NOT emit a signal
       await activeWatches[0]!.listener({
-        kind: "changes",
+        kind: "changed",
         changes: [{ path: join(agentsRoot, "bb-native-other", "agent_1", "metadata.json"), type: "update" }],
       });
       expect(harness.experimental_getSignals()).toHaveLength(0);
 
       // Change in target thread MUST emit a signal
       await activeWatches[0]!.listener({
-        kind: "changes",
+        kind: "changed",
         changes: [{ path: join(agentsRoot, "bb-native-z-target", "agent_1", "metadata.json"), type: "create" }],
       });
       expect(harness.experimental_getSignals()).toHaveLength(1);

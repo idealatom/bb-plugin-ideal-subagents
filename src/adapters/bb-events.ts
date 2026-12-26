@@ -4,29 +4,40 @@ import {
   sortChildSubagents,
   sortSubagents,
   truncateChars,
-  truncateText,
   type SubagentDetail,
   type SubagentKind,
   type SubagentStatus,
   type SubagentStep,
   type SubagentSummary,
-  type SubagentTokens,
-  type SubagentToolCall,
   type SubagentToolCallStatus,
 } from "../types.js";
+import {
+  readReasoning,
+  readStatus,
+  readToolArguments,
+  readToolOutput,
+  summarizeTool,
+  type EventItem,
+} from "./bb-event-items.js";
+import {
+  Clipper,
+  asCount,
+  asNumber,
+  asRecord,
+  asString,
+  elapsedMs,
+  toIso,
+} from "./shared.js";
 
-export interface RawBbThreadEvent {
-  sequence: number;
+/** The part of a bb thread event row this reads. */
+export interface ThreadEvent {
+  seq: number;
   type: string;
-  itemId?: string | null;
-  itemKind?: string | null;
-  parentToolCallId?: string | null;
-  providerThreadId?: string | null;
-  createdAt?: number | string | null;
+  createdAt: number;
   data: unknown;
 }
 
-const EXCLUDED_BG_TASK_TYPES = new Set([
+const SHELL_TASK_TYPES = new Set([
   "local_bash",
   "bash",
   "shell",
@@ -34,243 +45,34 @@ const EXCLUDED_BG_TASK_TYPES = new Set([
   "terminal",
 ]);
 
-const WORKFLOW_BG_TASK_TYPES = new Set(["workflow", "local_workflow"]);
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function asString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() !== "" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function toIso(value: number | string | null | undefined): string | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return new Date(value).toISOString();
-  }
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
-  }
-  return null;
-}
-
-function mapStatus(raw: unknown): SubagentStatus {
-  if (typeof raw !== "string") return "unknown";
-  const lower = raw.toLowerCase();
-  if (
-    lower === "pending" ||
-    lower === "running" ||
-    lower === "in_progress" ||
-    lower === "inprogress" ||
-    lower === "started" ||
-    lower === "queued"
-  ) {
-    return "running";
-  }
-  if (
-    lower === "completed" ||
-    lower === "done" ||
-    lower === "succeeded" ||
-    lower === "skipped"
-  ) {
-    return "completed";
-  }
-  if (
-    lower === "failed" ||
-    lower === "error" ||
-    lower === "cancelled" ||
-    lower === "canceled" ||
-    lower === "aborted" ||
-    lower === "interrupted" ||
-    lower === "killed" ||
-    lower === "stopped"
-  ) {
-    return "failed";
-  }
-  return "unknown";
-}
-
-function mapStepStatus(status: SubagentStatus): SubagentToolCallStatus {
-  if (status === "running") return "running";
-  if (status === "failed") return "failed";
-  return "completed";
-}
-
-function parseRecord(raw: unknown): Record<string, unknown> | null {
-  const direct = asRecord(raw);
-  if (direct) return direct;
-  if (typeof raw === "string" && raw.trim() !== "") {
-    try {
-      return asRecord(JSON.parse(raw));
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function extractToolArguments(
-  item: Record<string, unknown>,
-): Record<string, unknown> | null {
-  return parseRecord(item.arguments) ?? parseRecord(item.input);
-}
-
-function summarizeToolArgs(
-  item: Record<string, unknown>,
-  preparsedArgs?: Record<string, unknown> | null,
-): string {
-  const kind = asString(item.type) ?? "";
-  if (kind === "commandExecution") {
-    const cmd = asString(item.command) ?? asString(item.cmd) ?? "";
-    return truncateChars(cmd, LIMITS.maxToolSummaryChars).value;
-  }
-  if (kind === "webFetch") {
-    return truncateChars(asString(item.url) ?? "", LIMITS.maxToolSummaryChars).value;
-  }
-  if (kind === "webSearch" || kind === "search") {
-    const queriesJoined = Array.isArray(item.queries)
-      ? item.queries.filter((q): q is string => typeof q === "string" && q.trim() !== "").join(", ")
-      : null;
-    const query =
-      asString(item.query) ??
-      asString(queriesJoined) ??
-      asString(item.pattern) ??
-      "";
-    return truncateChars(query, LIMITS.maxToolSummaryChars).value;
-  }
-  if (kind === "fileRead" || kind === "fileChange") {
-    const filePath =
-      asString(item.path) ??
-      asString(item.filePath) ??
-      (Array.isArray(item.changes) && item.changes.length > 0
-        ? asString(asRecord(item.changes[0])?.path)
-        : null) ??
-      "";
-    return truncateChars(filePath, LIMITS.maxToolSummaryChars).value;
-  }
-  const args = preparsedArgs !== undefined ? preparsedArgs : extractToolArguments(item);
-  if (args) {
-    const first =
-      asString(args.path) ??
-      asString(args.Path) ??
-      asString(args.file_path) ??
-      asString(args.url) ??
-      asString(args.command) ??
-      asString(args.query) ??
-      asString(args.CommandLine);
-    if (first) return truncateChars(first, LIMITS.maxToolSummaryChars).value;
-    try {
-      return truncateChars(JSON.stringify(args), LIMITS.maxToolSummaryChars).value;
-    } catch {
-      return "";
-    }
-  }
-  const presentation = asRecord(item.presentation);
-  return truncateChars(
-    asString(presentation?.title) ?? "",
-    LIMITS.maxToolSummaryChars,
-  ).value;
-}
-
-function extractReasoningText(item: Record<string, unknown>): string | null {
-  const parts: string[] = [];
-  if (Array.isArray(item.summary)) {
-    for (const s of item.summary) {
-      if (typeof s === "string" && s.trim() !== "") parts.push(s.trim());
-      else {
-        const rec = asRecord(s);
-        const text = asString(rec?.text);
-        if (text) parts.push(text.trim());
-      }
-    }
-  } else if (typeof item.summary === "string" && item.summary.trim() !== "") {
-    parts.push(item.summary.trim());
-  }
-  if (Array.isArray(item.content)) {
-    for (const c of item.content) {
-      if (typeof c === "string" && c.trim() !== "") parts.push(c.trim());
-      else {
-        const rec = asRecord(c);
-        const text = asString(rec?.text);
-        if (text) parts.push(text.trim());
-      }
-    }
-  } else if (typeof item.content === "string" && item.content.trim() !== "") {
-    parts.push(item.content.trim());
-  } else if (typeof item.text === "string" && item.text.trim() !== "") {
-    parts.push(item.text.trim());
-  }
-  return parts.length > 0 ? parts.join("\n\n") : null;
-}
-
-function extractToolOutput(item: Record<string, unknown>): string | null {
-  const candidates = [
-    item.aggregatedOutput,
-    item.resultText,
-    item.output,
-    item.result,
-    item.error,
-    item.summary,
-  ];
-  for (const c of candidates) {
-    if (typeof c === "string" && c.trim() !== "") return c;
-    if (c !== undefined && c !== null && typeof c === "object") {
-      try {
-        const serialized = JSON.stringify(c);
-        if (serialized && serialized !== "{}") return serialized;
-      } catch {
-        // ignore unserializable
-      }
-    }
-  }
-  return null;
-}
-
-/** Whether an event can affect a subagent; the thread's own activity cannot. */
-export function isSubagentEvent(event: RawBbThreadEvent): boolean {
-  if (event.itemKind === "delegation" || event.itemKind === "backgroundTask") {
-    return true;
-  }
-  const data = asRecord(event.data);
-  const item = asRecord(data?.item);
-  return (
-    item?.type === "delegation" ||
-    item?.type === "backgroundTask" ||
-    asString(event.parentToolCallId) !== null ||
-    asString(data?.parentToolCallId) !== null ||
-    asString(item?.parentToolCallId) !== null
-  );
+/** The call that launched the agent this event belongs to. */
+function parentCallIdOf(
+  data: Record<string, unknown>,
+  item: EventItem | null,
+): string | null {
+  return asString(data.parentToolCallId) ?? asString(item?.parentToolCallId);
 }
 
 export function extractProviderThreadId(
-  events: readonly RawBbThreadEvent[],
+  events: readonly ThreadEvent[],
 ): string | null {
-  let fallback: string | null = null;
+  let first: string | null = null;
   for (const event of events) {
-    const data = asRecord(event.data);
-    const id = asString(event.providerThreadId) ?? asString(data?.providerThreadId);
-    if (id === null) continue;
-    if (event.type === "thread/identity") return id;
-    if (fallback === null) fallback = id;
+    const id = asString(asRecord(event.data)?.providerThreadId);
+    if (id !== null && event.type === "thread/identity") return id;
+    first ??= id;
   }
-  return fallback;
+  return first;
 }
 
-interface RecordedUsage {
+interface Usage {
   durationMs: number | null;
   input: number | null;
   output: number | null;
   cacheRead: number | null;
 }
 
-interface MutableSubagent {
+interface Agent {
   id: string;
   parentId: string | null;
   depth: number;
@@ -281,729 +83,586 @@ interface MutableSubagent {
   status: SubagentStatus;
   startedAt: string | null;
   finishedAt: string | null;
-  usageBySource: Map<string, RecordedUsage>;
-  explicitToolCallCount: number | null;
+  /** Latest report of each item; an agent's items add up. */
+  usage: Map<string, Usage>;
+  reportedToolCalls: number;
   prompt: string | null;
   finalOutput: string | null;
-  handbackInvocationIds: Set<string>;
-  pendingHandbackByToolId: Map<string, string>;
+  /** Calls whose result the agent handed back itself, which nothing overrides. */
+  handedBack: Set<string>;
+  handbackDrafts: Map<string, string>;
   turnCount: number;
-  /** Background runs still going; they outlive the tool call that launched them. */
+  /** Background runs still going; they outlive the call that launched them. */
   liveTaskIds: Set<string>;
-  invocationIds: Set<string>;
-  stepOrder: string[];
-  stepsByKey: Map<string, SubagentStep>;
-  toolCallKeys: Map<string, { stepKey: string; toolIndex: number }>;
+  callIds: Set<string>;
+  steps: Map<string, SubagentStep>;
   latestActivity: string | null;
-  truncated: boolean;
+  clip: Clipper;
 }
 
-function createMutable(
-  id: string,
-  parentId: string | null,
-  depth: number,
-  kind: SubagentKind,
-  title: string,
-  startedAt: string | null,
-): MutableSubagent {
-  return {
-    id,
-    parentId,
-    depth,
-    kind,
-    title,
-    subagentType: null,
-    model: null,
-    status: "running",
-    startedAt,
-    finishedAt: null,
-    usageBySource: new Map(),
-    explicitToolCallCount: null,
-    prompt: null,
-    finalOutput: null,
-    handbackInvocationIds: new Set<string>(),
-    pendingHandbackByToolId: new Map<string, string>(),
-    turnCount: 0,
-    liveTaskIds: new Set<string>(),
-    invocationIds: new Set<string>(),
-    stepOrder: [],
-    stepsByKey: new Map<string, SubagentStep>(),
-    toolCallKeys: new Map(),
-    latestActivity: null,
-    truncated: false,
-  };
+/** A call that launched or resumed an agent, as that agent's turn. */
+interface Call {
+  id: string;
+  agent: Agent;
+  turnIndex: number;
 }
 
-function recordUsage(
-  target: MutableSubagent,
-  sourceKey: string,
-  usage: Record<string, unknown> | null,
-): void {
-  if (!usage) return;
-  const durationMs = asNumber(usage.durationMs);
-  const input =
-    asNumber(usage.inputTokens) ??
-    asNumber(usage.input_tokens) ??
-    asNumber(usage.input) ??
-    asNumber(usage.totalTokens);
-  const output =
-    asNumber(usage.outputTokens) ??
-    asNumber(usage.output_tokens) ??
-    asNumber(usage.output);
-  const cacheRead =
-    asNumber(usage.cacheReadTokens) ??
-    asNumber(usage.cache_read_tokens) ??
-    asNumber(usage.cacheRead);
-  if (
-    durationMs === null &&
-    input === null &&
-    output === null &&
-    cacheRead === null
-  ) {
-    return;
-  }
-  const prev = target.usageBySource.get(sourceKey);
-  target.usageBySource.set(sourceKey, {
-    durationMs:
-      durationMs !== null && durationMs >= 0
-        ? Math.round(durationMs)
-        : prev?.durationMs ?? null,
-    input: input !== null ? Math.max(0, Math.round(input)) : prev?.input ?? null,
-    output: output !== null ? Math.max(0, Math.round(output)) : prev?.output ?? null,
-    cacheRead:
-      cacheRead !== null
-        ? Math.max(0, Math.round(cacheRead))
-        : prev?.cacheRead ?? null,
-  });
+interface ItemEvent {
+  item: EventItem;
+  itemId: string;
+  parentCallId: string | null;
+  at: string | null;
+  started: boolean;
+  completed: boolean;
 }
 
-function aggregateUsage(target: MutableSubagent): {
-  durationMs: number | null;
-  tokens: SubagentTokens | null;
-} {
-  let durationMs: number | null = null;
-  let input: number | null = null;
-  let output: number | null = null;
-  let cacheRead: number | null = null;
-  for (const u of target.usageBySource.values()) {
-    if (u.durationMs !== null) durationMs = (durationMs ?? 0) + u.durationMs;
-    if (u.input !== null) input = (input ?? 0) + u.input;
-    if (u.output !== null) output = (output ?? 0) + u.output;
-    if (u.cacheRead !== null) cacheRead = (cacheRead ?? 0) + u.cacheRead;
-  }
-  const tokens =
-    input !== null || output !== null || cacheRead !== null
-      ? { input, output, cacheRead }
-      : null;
-  return { durationMs, tokens };
-}
-
-function isAllowedTopLevelBackgroundTask(item: Record<string, unknown>): boolean {
-  const taskType = (asString(item.taskType) ?? "").toLowerCase();
-  if (taskType === "" || EXCLUDED_BG_TASK_TYPES.has(taskType)) {
-    return false;
-  }
-  return (
-    taskType.includes("agent") ||
-    taskType.includes("subagent") ||
-    WORKFLOW_BG_TASK_TYPES.has(taskType) ||
-    taskType.includes("workflow")
-  );
-}
-
-export interface ReducedBbEvents {
+export interface ReducedThreadEvents {
   summaries: SubagentSummary[];
   details: Map<string, SubagentDetail>;
   truncated: boolean;
 }
 
-export function reduceBbEventsToSubagents(
-  events: readonly RawBbThreadEvent[],
-): ReducedBbEvents {
-  const groups = new Map<string, MutableSubagent>();
-  const invocationToGroup = new Map<string, { groupId: string; turnIndex: number }>();
-  // An agent keeps its familyId when a later message resumes it.
-  const familyToGroup = new Map<string, string>();
-  const reasoningStartedAt = new Map<string, string>();
+function settle(
+  agent: Agent,
+  status: "completed" | "failed",
+  at: string | null,
+): void {
+  agent.status = status;
+  agent.finishedAt = at ?? agent.finishedAt;
+  agent.latestActivity = status === "failed" ? "Failed" : "Completed";
+}
 
-  const ensureStep = (
-    group: MutableSubagent,
-    stepKey: string,
-    turnIndex: number,
-    timestamp: string | null,
-    status: SubagentToolCallStatus,
-  ): SubagentStep => {
-    const existing = group.stepsByKey.get(stepKey);
-    if (existing) {
-      existing.status = status;
-      if (timestamp && !existing.timestamp) existing.timestamp = timestamp;
-      return existing;
-    }
-    const step: SubagentStep = {
-      index: group.stepOrder.length + 1,
+function setPrompt(agent: Agent, prompt: string | null): void {
+  if (prompt === null || agent.prompt !== null) return;
+  agent.prompt = agent.clip.text(prompt, LIMITS.maxPromptOrOutputBytes);
+}
+
+function setOutput(agent: Agent, output: string | null): void {
+  if (output === null) return;
+  agent.finalOutput = agent.clip.text(output, LIMITS.maxPromptOrOutputBytes);
+}
+
+function recordUsage(agent: Agent, source: string, raw: unknown): void {
+  const usage = asRecord(raw);
+  if (!usage) return;
+  const previous = agent.usage.get(source);
+  const read = (field: keyof Usage, ...names: string[]): number | null => {
+    const name = names.find((key) => asNumber(usage[key]) !== null);
+    return name ? asCount(usage[name]) : (previous?.[field] ?? null);
+  };
+  agent.usage.set(source, {
+    durationMs: read("durationMs", "durationMs"),
+    input: read("input", "inputTokens", "input_tokens", "input", "totalTokens"),
+    output: read("output", "outputTokens", "output_tokens", "output"),
+    cacheRead: read(
+      "cacheRead",
+      "cacheReadTokens",
+      "cache_read_tokens",
+      "cacheRead",
+    ),
+  });
+}
+
+function totalUsage(agent: Agent, field: keyof Usage): number | null {
+  let total: number | null = null;
+  for (const { [field]: value } of agent.usage.values()) {
+    if (value !== null) total = (total ?? 0) + value;
+  }
+  return total;
+}
+
+function openStep(
+  agent: Agent,
+  key: string,
+  turnIndex: number,
+  at: string | null,
+  status: SubagentToolCallStatus,
+): SubagentStep {
+  let step = agent.steps.get(key);
+  if (!step) {
+    step = {
+      index: agent.steps.size + 1,
       turnIndex,
-      timestamp,
+      timestamp: at,
       status,
-      model: group.model,
+      model: agent.model,
       thinking: null,
       text: null,
       toolCalls: [],
     };
-    group.stepOrder.push(stepKey);
-    group.stepsByKey.set(stepKey, step);
-    return step;
-  };
+    agent.steps.set(key, step);
+  }
+  step.status = status;
+  return step;
+}
 
-  for (const event of events) {
+/** Builds up a thread's subagents from its events, in order. */
+export class SubagentReducer {
+  private readonly agents = new Map<string, Agent>();
+  private readonly calls = new Map<string, Call>();
+  /** An agent keeps its familyId when a later message resumes it. */
+  private readonly agentByFamily = new Map<string, Agent>();
+  private readonly reasoningStartedAt = new Map<string, string>();
+
+  apply(event: ThreadEvent): void {
     const data = asRecord(event.data);
-    if (!data) continue;
+    if (!data) return;
     const item = asRecord(data.item);
-    const ts = toIso(event.createdAt);
-    const parentToolCallId =
-      asString(event.parentToolCallId) ??
-      asString(data.parentToolCallId) ??
-      asString(item?.parentToolCallId);
+    const at = toIso(event.createdAt);
+    const parentCallId = parentCallIdOf(data, item);
+    const parentCall = this.calls.get(parentCallId ?? "");
 
-    // 1. Handle agentMessage / reasoning deltas for child items
-    if (
-      (event.type === "item/agentMessage/delta" ||
-        event.type === "item/reasoning/delta" ||
-        event.type === "item/reasoning/summaryTextDelta" ||
-        event.type === "item/reasoning/textDelta") &&
-      parentToolCallId !== null
-    ) {
-      const mapping = invocationToGroup.get(parentToolCallId);
-      if (!mapping) continue;
-      const group = groups.get(mapping.groupId);
-      if (!group) continue;
-      const itemId = asString(data.itemId) ?? asString(event.itemId) ?? `delta-${event.sequence}`;
-      const delta = typeof data.delta === "string" ? data.delta : "";
-      if (delta === "") continue;
-
-      const isReasoning = event.type.startsWith("item/reasoning/");
-      const stepKey = `${isReasoning ? "reason" : "msg"}:${itemId}`;
-      const step = ensureStep(group, stepKey, mapping.turnIndex, ts, "running");
-      if (isReasoning) {
-        const next = (step.thinking ?? "") + delta;
-        const bounded = truncateText(next, LIMITS.maxThinkingBytes);
-        step.thinking = bounded.value;
-        if (bounded.truncated) group.truncated = true;
-        group.latestActivity = "Thinking…";
-      } else {
-        const next = (step.text ?? "") + delta;
-        const bounded = truncateText(next, LIMITS.maxPromptOrOutputBytes);
-        step.text = bounded.value;
-        if (bounded.truncated) group.truncated = true;
-        if (!group.handbackInvocationIds.has(parentToolCallId)) {
-          group.finalOutput = step.text;
-        }
-        group.latestActivity = "Responding…";
-      }
-      continue;
+    if (!item) {
+      if (parentCall) this.applyDelta(parentCall, event.type, data, at);
+      return;
     }
 
-    if (!item) continue;
-    const itemType = asString(item.type) ?? asString(event.itemKind);
-    const itemId = asString(item.id) ?? asString(event.itemId);
-    if (!itemType || !itemId) continue;
-
-    // 2. Delegations (top-level or nested)
-    if (itemType === "delegation") {
-      const parentMapping =
-        parentToolCallId !== null ? invocationToGroup.get(parentToolCallId) : undefined;
-      const parentGroup = parentMapping ? groups.get(parentMapping.groupId) : undefined;
-      const depth = parentGroup ? parentGroup.depth + 1 : 0;
-      if (depth > LIMITS.maxNestingDepth) continue;
-
-      const childRef = asString(item.childRef);
-      const groupId = childRef ?? itemId;
-      const presentation = asRecord(item.presentation);
-      const title =
-        asString(item.label) ??
-        asString(presentation?.title) ??
-        "Subagent";
-
-      let group = groups.get(groupId);
-      if (!group) {
-        group = createMutable(
-          groupId,
-          parentGroup ? parentGroup.id : null,
-          depth,
-          "subagent",
-          title,
-          ts,
-        );
-        groups.set(groupId, group);
-      } else {
-        if (title && title !== "Subagent") group.title = title;
-      }
-
-      if (!group.invocationIds.has(itemId)) {
-        group.invocationIds.add(itemId);
-        group.turnCount += 1;
-        invocationToGroup.set(itemId, {
-          groupId: group.id,
-          turnIndex: group.turnCount,
-        });
-      }
-
-      const detailType =
-        asString(item.subagentType) ?? asString(presentation?.detail);
-      if (detailType) group.subagentType = detailType;
-      const model = asString(item.model);
-      if (model) group.model = model;
-      const prompt = asString(item.prompt);
-      if (prompt && !group.prompt) {
-        const bounded = truncateText(prompt, LIMITS.maxPromptOrOutputBytes);
-        group.prompt = bounded.value;
-        if (bounded.truncated) group.truncated = true;
-      }
-
-      // A background launch completes its tool call at once and returns launch
-      // metadata, not a result; the agent's own task reports how it went.
-      const launchedInBackground = group.liveTaskIds.size > 0;
-      const status = mapStatus(item.status);
-      if (!launchedInBackground) {
-        if (status !== "unknown") group.status = status;
-        if (status === "completed" || status === "failed") {
-          group.finishedAt = ts ?? group.finishedAt;
-          group.latestActivity = status === "failed" ? "Failed" : "Completed";
-        } else if (status === "running") {
-          group.finishedAt = null;
-          group.latestActivity = group.latestActivity ?? "Running…";
-        }
-      }
-
-      const summaryText = asString(item.summary) ?? asString(item.output);
-      if (
-        summaryText &&
-        !launchedInBackground &&
-        !group.handbackInvocationIds.has(itemId)
-      ) {
-        const bounded = truncateText(summaryText, LIMITS.maxPromptOrOutputBytes);
-        group.finalOutput = bounded.value;
-        if (bounded.truncated) group.truncated = true;
-      }
-      recordUsage(group, `del:${itemId}`, asRecord(item.usage));
-      continue;
-    }
-
-    // 3. Background tasks — exclude bash/shell; merge child metadata; allow standalone agent/workflow
-    if (itemType === "backgroundTask") {
-      const isAgentTask = !EXCLUDED_BG_TASK_TYPES.has(
-        (asString(item.taskType) ?? "").toLowerCase(),
-      );
-      const familyId = isAgentTask ? asString(item.familyId) : null;
-      let parentMapping =
-        parentToolCallId !== null ? invocationToGroup.get(parentToolCallId) : undefined;
-      const resumedGroup =
-        !parentMapping && familyId !== null
-          ? groups.get(familyToGroup.get(familyId) ?? "")
-          : undefined;
-      if (resumedGroup && parentToolCallId !== null) {
-        resumedGroup.turnCount += 1;
-        resumedGroup.startedAt = ts ?? resumedGroup.startedAt;
-        parentMapping = { groupId: resumedGroup.id, turnIndex: resumedGroup.turnCount };
-        invocationToGroup.set(parentToolCallId, parentMapping);
-      }
-      if (parentMapping) {
-        const parentGroup = groups.get(parentMapping.groupId);
-        if (parentGroup && isAgentTask) {
-          if (familyId !== null) familyToGroup.set(familyId, parentGroup.id);
-          recordUsage(parentGroup, `bg:${itemId}`, asRecord(item.usage));
-          const summaryText = asString(item.summary);
-          if (
-            summaryText &&
-            !parentGroup.finalOutput &&
-            !(
-              parentToolCallId !== null &&
-              parentGroup.handbackInvocationIds.has(parentToolCallId)
-            )
-          ) {
-            const bounded = truncateText(summaryText, LIMITS.maxPromptOrOutputBytes);
-            parentGroup.finalOutput = bounded.value;
-            if (bounded.truncated) parentGroup.truncated = true;
-          }
-          const model = asString(item.model);
-          if (model) parentGroup.model = model;
-          const bgStatus = mapStatus(item.taskStatus ?? item.status);
-          if (bgStatus === "running") {
-            parentGroup.liveTaskIds.add(itemId);
-            parentGroup.status = "running";
-            parentGroup.finishedAt = null;
-          } else if (bgStatus !== "unknown") {
-            parentGroup.liveTaskIds.delete(itemId);
-            if (parentGroup.liveTaskIds.size === 0) {
-              parentGroup.status = bgStatus;
-              parentGroup.finishedAt = ts ?? parentGroup.finishedAt;
-              parentGroup.latestActivity =
-                bgStatus === "failed" ? "Failed" : "Completed";
-            }
-          }
-        }
-        continue;
-      }
-
-      if (!isAllowedTopLevelBackgroundTask(item)) {
-        continue;
-      }
-
-      const taskType = (asString(item.taskType) ?? "").toLowerCase();
-      const kind: SubagentKind =
-        WORKFLOW_BG_TASK_TYPES.has(taskType) || taskType.includes("workflow")
-          ? "workflow"
-          : "subagent";
-      const title =
-        asString(item.description) ??
-        asString(asRecord(item.presentation)?.title) ??
-        (kind === "workflow" ? "Workflow" : "Background agent");
-      const groupId = itemId;
-      let group = groups.get(groupId);
-      if (!group) {
-        group = createMutable(groupId, null, 0, kind, title, ts);
-        groups.set(groupId, group);
-      }
-      if (!group.invocationIds.has(itemId)) {
-        group.invocationIds.add(itemId);
-        group.turnCount = Math.max(1, group.turnCount);
-        invocationToGroup.set(itemId, { groupId: group.id, turnIndex: 1 });
-      }
-      group.subagentType = asString(item.taskType) ?? group.subagentType;
-      const model = asString(item.model);
-      if (model) group.model = model;
-      const status = mapStatus(item.taskStatus ?? item.status);
-      if (status !== "unknown") group.status = status;
-      if (status === "completed" || status === "failed") {
-        group.finishedAt = ts ?? group.finishedAt;
-        group.latestActivity = status === "failed" ? "Failed" : "Completed";
-      } else {
-        group.finishedAt = null;
-        group.latestActivity = "Running…";
-      }
-      recordUsage(group, `bg:${itemId}`, asRecord(item.usage));
-      const summaryText = asString(item.summary);
-      if (summaryText && !group.handbackInvocationIds.has(itemId)) {
-        const bounded = truncateText(summaryText, LIMITS.maxPromptOrOutputBytes);
-        group.finalOutput = bounded.value;
-        if (bounded.truncated) group.truncated = true;
-      }
-
-      // Optional workflow.agents array attached to workflow backgroundTask (BB SDK schema + generic fallback)
-      const workflowRec = asRecord(item.workflow);
-      const workflowAgents = Array.isArray(workflowRec?.agents)
-        ? workflowRec.agents
-        : [];
-      for (let agentPos = 0; agentPos < workflowAgents.length; agentPos++) {
-        const rec = asRecord(workflowAgents[agentPos]);
-        if (!rec) continue;
-        const explicitId = asString(rec.id) ?? asString(rec.agentId);
-        const indexNum = asNumber(rec.index);
-        const childId =
-          explicitId ??
-          (indexNum !== null
-            ? `${group.id}:agent:${Math.round(indexNum)}`
-            : `${group.id}:agent:${agentPos}`);
-        const childTitle = asString(rec.label) ?? asString(rec.name) ?? childId;
-        const childStartedAt = toIso(
-          typeof rec.startedAt === "number" || typeof rec.startedAt === "string"
-            ? rec.startedAt
-            : null,
-        ) ?? ts;
-        let childGroup = groups.get(childId);
-        if (!childGroup) {
-          childGroup = createMutable(
-            childId,
-            group.id,
-            group.depth + 1,
-            "subagent",
-            childTitle,
-            childStartedAt,
-          );
-          groups.set(childId, childGroup);
-        } else if (childTitle) {
-          childGroup.title = childTitle;
-        }
-        const childStatus = mapStatus(rec.state ?? rec.status);
-        if (childStatus !== "unknown") childGroup.status = childStatus;
-        if (childStatus === "completed" || childStatus === "failed") {
-          childGroup.latestActivity =
-            childStatus === "failed" ? "Failed" : "Completed";
-        } else if (childStatus === "running") {
-          childGroup.latestActivity = "Running…";
-        }
-        const childType = asString(rec.agentType);
-        if (childType) childGroup.subagentType = childType;
-        const childModel = asString(rec.model);
-        if (childModel) childGroup.model = childModel;
-        const childPrompt = asString(rec.promptPreview);
-        if (childPrompt && !childGroup.prompt) {
-          const bounded = truncateText(childPrompt, LIMITS.maxPromptOrOutputBytes);
-          childGroup.prompt = bounded.value;
-          if (bounded.truncated) childGroup.truncated = true;
-        }
-        const childSummary =
-          asString(rec.resultPreview) ??
-          asString(rec.error) ??
-          asString(rec.summary) ??
-          asString(rec.output);
-        if (childSummary) {
-          const bounded = truncateText(childSummary, LIMITS.maxPromptOrOutputBytes);
-          childGroup.finalOutput = bounded.value;
-          if (bounded.truncated) childGroup.truncated = true;
-        }
-        const childToolCalls = asNumber(rec.toolCalls);
-        if (childToolCalls !== null && childToolCalls >= 0) {
-          childGroup.explicitToolCallCount = Math.round(childToolCalls);
-        }
-        const childUsage: Record<string, unknown> = {
-          ...(asRecord(rec.tokens) ?? {}),
-          ...(asNumber(rec.durationMs) !== null ? { durationMs: rec.durationMs } : {}),
-        };
-        recordUsage(childGroup, `wf-agent:${childId}`, childUsage);
-      }
-      continue;
-    }
-
-    // 4. Child activity items attached to a delegation / background agent
-    if (parentToolCallId === null) continue;
-    const mapping = invocationToGroup.get(parentToolCallId);
-    if (!mapping) continue;
-    const group = groups.get(mapping.groupId);
-    if (!group) continue;
-
-    if (itemType === "reasoning") {
-      const thinkingText = extractReasoningText(item);
-      const stepKey = `reason:${itemId}`;
-      if (event.type === "item/started" && ts) reasoningStartedAt.set(itemId, ts);
-      const existing = group.stepsByKey.get(stepKey);
-      if (!thinkingText) {
-        if (existing && event.type === "item/completed") {
-          existing.status = "completed";
-        }
-        continue;
-      }
-      const step = ensureStep(
-        group,
-        stepKey,
-        mapping.turnIndex,
-        ts,
-        event.type === "item/completed" ? "completed" : "running",
-      );
-      const bounded = truncateText(thinkingText, LIMITS.maxThinkingBytes);
-      step.thinking = bounded.value;
-      const startedAt = reasoningStartedAt.get(itemId);
-      if (event.type === "item/completed" && ts && startedAt) {
-        step.thinkingMs = Math.max(0, Date.parse(ts) - Date.parse(startedAt));
-      }
-      if (bounded.truncated) group.truncated = true;
-      group.latestActivity = "Thinking…";
-      continue;
-    }
-
-    if (itemType === "agentMessage") {
-      const text = asString(item.text) ?? asString(item.content);
-      const stepKey = `msg:${itemId}`;
-      const existing = group.stepsByKey.get(stepKey);
-      if (!text) {
-        if (existing && event.type === "item/completed") {
-          existing.status = "completed";
-        }
-        continue;
-      }
-      const step = ensureStep(
-        group,
-        stepKey,
-        mapping.turnIndex,
-        ts,
-        event.type === "item/completed" ? "completed" : "running",
-      );
-      const bounded = truncateText(text, LIMITS.maxPromptOrOutputBytes);
-      step.text = bounded.value;
-      if (bounded.truncated) group.truncated = true;
-      if (!group.handbackInvocationIds.has(parentToolCallId)) {
-        group.finalOutput = step.text;
-      }
-      group.latestActivity = "Responding…";
-      continue;
-    }
-
-    // Tool-like child items: commandExecution, toolCall, fileRead, fileChange, search, webFetch, webSearch, etc.
-    const toolName = asString(item.tool) ?? itemType;
-    const toolArgs = extractToolArguments(item);
-    const toolStatus = mapStepStatus(
-      mapStatus(
-        item.status ?? (event.type === "item/completed" ? "completed" : "running"),
-      ),
-    );
-    let handbackSummary: string | null = null;
-    if (toolName === "SubagentHandback") {
-      const explicitMsg = asString(toolArgs?.message);
-      if (explicitMsg) {
-        const firstLine = explicitMsg
-          .split(/\r?\n/u)
-          .map((l) => l.trim())
-          .find(Boolean);
-        if (firstLine) {
-          handbackSummary = truncateChars(
-            firstLine,
-            LIMITS.maxToolSummaryChars,
-          ).value;
-        }
-      }
-      if (toolStatus === "failed") {
-        group.pendingHandbackByToolId.delete(itemId);
-      } else if (toolStatus === "completed") {
-        const handbackMsg =
-          explicitMsg ?? group.pendingHandbackByToolId.get(itemId) ?? null;
-        group.pendingHandbackByToolId.delete(itemId);
-        if (handbackMsg) {
-          const bounded = truncateText(handbackMsg, LIMITS.maxPromptOrOutputBytes);
-          group.finalOutput = bounded.value;
-          group.handbackInvocationIds.add(parentToolCallId);
-          if (bounded.truncated) group.truncated = true;
-        }
-      } else if (explicitMsg) {
-        group.pendingHandbackByToolId.set(itemId, explicitMsg);
-      }
-    }
-    const summary = handbackSummary ?? summarizeToolArgs(item, toolArgs);
-    const rawOut = extractToolOutput(item);
-    let outputPreview: string | null = null;
-    if (rawOut !== null) {
-      const bounded = truncateText(rawOut, LIMITS.maxToolOutputBytes);
-      outputPreview = bounded.value;
-      if (bounded.truncated) group.truncated = true;
-    }
-
-    const exitCode = asNumber(item.exitCode);
-
-    const existingToolRef = group.toolCallKeys.get(itemId);
-    if (existingToolRef) {
-      const step = group.stepsByKey.get(existingToolRef.stepKey);
-      const existingTc = step?.toolCalls[existingToolRef.toolIndex];
-      if (step && existingTc) {
-        existingTc.status = toolStatus;
-        if (summary) existingTc.summary = summary;
-        if (outputPreview !== null) existingTc.outputPreview = outputPreview;
-        if (exitCode !== null) existingTc.exitCode = exitCode;
-        if (step.timestamp && ts) {
-          const diff = Date.parse(ts) - Date.parse(step.timestamp);
-          if (Number.isFinite(diff) && diff >= 0) {
-            existingTc.durationMs = Math.round(diff);
-          }
-        }
-        step.status = toolStatus;
-      }
-    } else {
-      const stepKey = `tool:${itemId}`;
-      const step = ensureStep(group, stepKey, mapping.turnIndex, ts, toolStatus);
-      const tc: SubagentToolCall = {
-        id: itemId,
-        name: toolName,
-        summary,
-        status: toolStatus,
-        durationMs: null,
-        outputPreview,
-        exitCode,
-      };
-      step.toolCalls.push(tc);
-      group.toolCallKeys.set(itemId, {
-        stepKey,
-        toolIndex: step.toolCalls.length - 1,
-      });
-    }
-    group.latestActivity = summary ? `${toolName} ${summary}` : toolName;
-  }
-
-  // Finalize summaries and child links
-  const childrenByParent = new Map<string, SubagentSummary[]>();
-  const summaryById = new Map<string, SubagentSummary>();
-
-  // Build base summaries first (bottom-up child counts resolved in pass 2)
-  const buildSteps = (group: MutableSubagent): { steps: SubagentStep[]; truncated: boolean } => {
-    const allSteps = group.stepOrder
-      .map((k) => group.stepsByKey.get(k))
-      .filter((s): s is SubagentStep => s !== undefined);
-    const capped = capList(allSteps, LIMITS.maxSteps, true);
-    return { steps: capped.items, truncated: capped.truncated || group.truncated };
-  };
-
-  for (const group of groups.values()) {
-    const allSteps = group.stepOrder
-      .map((k) => group.stepsByKey.get(k))
-      .filter((s): s is SubagentStep => s !== undefined);
-    const stepToolCalls = allSteps.reduce((acc, s) => acc + s.toolCalls.length, 0);
-    const toolCallCount = Math.max(stepToolCalls, group.explicitToolCallCount ?? 0);
-    const usage = aggregateUsage(group);
-    let durationMs = usage.durationMs;
-    if (durationMs === null && group.startedAt && group.finishedAt) {
-      const diff = Date.parse(group.finishedAt) - Date.parse(group.startedAt);
-      if (Number.isFinite(diff) && diff >= 0) durationMs = Math.round(diff);
-    }
-    const summary: SubagentSummary = {
-      id: group.id,
-      parentId: group.parentId,
-      source: "bb-events",
-      kind: group.kind,
-      title: truncateChars(group.title, 200).value,
-      subagentType: group.subagentType,
-      model: group.model,
-      status: group.status,
-      startedAt: group.startedAt,
-      finishedAt: group.finishedAt,
-      durationMs,
-      stepCount: allSteps.length,
-      toolCallCount,
-      childCount: 0,
-      runningChildCount: 0,
-      latestActivity: group.latestActivity
-        ? truncateChars(group.latestActivity, 160).value
-        : null,
-      tokens: usage.tokens,
-      callIds: [...group.invocationIds],
+    const itemId = asString(item.id);
+    if (itemId === null) return;
+    const itemEvent: ItemEvent = {
+      item,
+      itemId,
+      parentCallId,
+      at,
+      started: event.type === "item/started",
+      completed: event.type === "item/completed",
     };
-    summaryById.set(group.id, summary);
-    if (group.parentId !== null) {
-      const list = childrenByParent.get(group.parentId) ?? [];
-      list.push(summary);
-      childrenByParent.set(group.parentId, list);
+    if (item.type === "delegation") {
+      this.applyDelegation(itemEvent, parentCall?.agent ?? null);
+    } else if (item.type === "backgroundTask") {
+      this.applyTask(itemEvent, parentCall);
+    } else if (!parentCall) {
+      return;
+    } else if (item.type === "reasoning") {
+      this.applyReasoning(parentCall, itemEvent);
+    } else if (item.type === "agentMessage") {
+      this.applyMessage(parentCall, itemEvent);
+    } else {
+      this.applyToolCall(parentCall, itemEvent);
     }
   }
 
-  // Attach child counts
-  for (const [parentId, children] of childrenByParent.entries()) {
-    const parentSummary = summaryById.get(parentId);
-    if (!parentSummary) continue;
-    parentSummary.childCount = children.length;
-    parentSummary.runningChildCount = children.filter(
-      (c) => c.status === "running",
-    ).length;
+  private ensureAgent(
+    id: string,
+    parent: Agent | null,
+    kind: SubagentKind,
+    title: string,
+    startedAt: string | null,
+  ): Agent {
+    let agent = this.agents.get(id);
+    if (!agent) {
+      agent = {
+        id,
+        parentId: parent?.id ?? null,
+        depth: parent ? parent.depth + 1 : 0,
+        kind,
+        title,
+        subagentType: null,
+        model: null,
+        status: "running",
+        startedAt,
+        finishedAt: null,
+        usage: new Map(),
+        reportedToolCalls: 0,
+        prompt: null,
+        finalOutput: null,
+        handedBack: new Set(),
+        handbackDrafts: new Map(),
+        turnCount: 0,
+        liveTaskIds: new Set(),
+        callIds: new Set(),
+        steps: new Map(),
+        latestActivity: null,
+        clip: new Clipper(),
+      };
+      this.agents.set(id, agent);
+    }
+    return agent;
   }
 
-  const details = new Map<string, SubagentDetail>();
-  for (const group of groups.values()) {
-    const summary = summaryById.get(group.id)!;
-    const { steps, truncated: stepsTruncated } = buildSteps(group);
-    const rawChildren = sortChildSubagents(childrenByParent.get(group.id) ?? []);
-    const cappedChildren = capList(rawChildren, LIMITS.maxChildren, false);
-    details.set(group.id, {
-      summary,
-      prompt: group.prompt,
-      finalOutput: group.finalOutput,
-      steps,
-      children: cappedChildren.items,
-      truncated: stepsTruncated || cappedChildren.truncated,
+  private startTurn(agent: Agent, callId: string): Call {
+    agent.turnCount += 1;
+    const call = { id: callId, agent, turnIndex: agent.turnCount };
+    this.calls.set(callId, call);
+    return call;
+  }
+
+  private recordCall(agent: Agent, callId: string): void {
+    if (agent.callIds.has(callId)) return;
+    agent.callIds.add(callId);
+    this.startTurn(agent, callId);
+  }
+
+  private applyDelta(
+    call: Call,
+    eventType: string,
+    data: Record<string, unknown>,
+    at: string | null,
+  ): void {
+    const { agent, turnIndex } = call;
+    const itemId = asString(data.itemId);
+    const delta = typeof data.delta === "string" ? data.delta : "";
+    if (itemId === null || delta === "") return;
+
+    if (eventType.startsWith("item/reasoning/")) {
+      const step = openStep(agent, `reason:${itemId}`, turnIndex, at, "running");
+      this.setThinking(agent, step, (step.thinking ?? "") + delta);
+    } else if (eventType === "item/agentMessage/delta") {
+      const step = openStep(agent, `msg:${itemId}`, turnIndex, at, "running");
+      this.setMessage(call, step, (step.text ?? "") + delta);
+    }
+  }
+
+  private setThinking(agent: Agent, step: SubagentStep, text: string): void {
+    step.thinking = agent.clip.text(text, LIMITS.maxThinkingBytes);
+    agent.latestActivity = "Thinking…";
+  }
+
+  private setMessage(call: Call, step: SubagentStep, text: string): void {
+    const { agent } = call;
+    step.text = agent.clip.text(text, LIMITS.maxPromptOrOutputBytes);
+    if (!agent.handedBack.has(call.id)) agent.finalOutput = step.text;
+    agent.latestActivity = "Responding…";
+  }
+
+  private applyDelegation(
+    { item, itemId, at }: ItemEvent,
+    parent: Agent | null,
+  ): void {
+    if (parent && parent.depth >= LIMITS.maxNestingDepth) return;
+
+    const presentation = asRecord(item.presentation);
+    const title = asString(item.label) ?? asString(presentation?.title);
+    const agent = this.ensureAgent(
+      asString(item.childRef) ?? itemId,
+      parent,
+      "subagent",
+      title ?? "Subagent",
+      at,
+    );
+    agent.title = title ?? agent.title;
+    this.recordCall(agent, itemId);
+    agent.subagentType =
+      asString(item.subagentType) ??
+      asString(presentation?.detail) ??
+      agent.subagentType;
+    agent.model = asString(item.model) ?? agent.model;
+    setPrompt(agent, asString(item.prompt));
+    recordUsage(agent, `delegation:${itemId}`, item.usage);
+
+    // A background launch completes its call at once and returns launch
+    // metadata, not a result; the agent's own task reports how it went.
+    if (agent.liveTaskIds.size > 0) return;
+    const status = readStatus(item.status);
+    if (status === "completed" || status === "failed") {
+      settle(agent, status, at);
+    } else if (status === "running") {
+      agent.status = "running";
+      agent.finishedAt = null;
+      agent.latestActivity ??= "Running…";
+    }
+    if (!agent.handedBack.has(itemId)) {
+      setOutput(agent, asString(item.summary) ?? asString(item.output));
+    }
+  }
+
+  private applyTask(event: ItemEvent, parentCall: Call | undefined): void {
+    const { item, parentCallId, at } = event;
+    const taskType = (asString(item.taskType) ?? "").toLowerCase();
+    const isShell = SHELL_TASK_TYPES.has(taskType);
+    const familyId = isShell ? null : asString(item.familyId);
+
+    let call = parentCall;
+    const resumed = this.agentByFamily.get(familyId ?? "");
+    if (!call && resumed && parentCallId !== null) {
+      resumed.startedAt = at ?? resumed.startedAt;
+      call = this.startTurn(resumed, parentCallId);
+    }
+
+    if (call) {
+      if (familyId !== null) this.agentByFamily.set(familyId, call.agent);
+      if (!isShell) this.applyOwnTask(call, event);
+    } else if (/agent|workflow/u.test(taskType)) {
+      this.applyStandaloneTask(event, taskType.includes("workflow"));
+    }
+  }
+
+  /** The task that runs an agent some call launched. */
+  private applyOwnTask({ id, agent }: Call, { item, itemId, at }: ItemEvent): void {
+    recordUsage(agent, `task:${itemId}`, item.usage);
+    agent.model = asString(item.model) ?? agent.model;
+    if (!agent.finalOutput && !agent.handedBack.has(id)) {
+      setOutput(agent, asString(item.summary));
+    }
+    const status = readStatus(item.taskStatus ?? item.status);
+    if (status === "running") {
+      agent.liveTaskIds.add(itemId);
+      agent.status = "running";
+      agent.finishedAt = null;
+    } else if (status !== "unknown") {
+      agent.liveTaskIds.delete(itemId);
+      if (agent.liveTaskIds.size === 0) settle(agent, status, at);
+    }
+  }
+
+  /** An agent or a workflow known only by its task. */
+  private applyStandaloneTask(
+    { item, itemId, at }: ItemEvent,
+    isWorkflow: boolean,
+  ): void {
+    const agent = this.ensureAgent(
+      itemId,
+      null,
+      isWorkflow ? "workflow" : "subagent",
+      asString(item.description) ??
+        asString(asRecord(item.presentation)?.title) ??
+        (isWorkflow ? "Workflow" : "Background agent"),
+      at,
+    );
+    this.recordCall(agent, itemId);
+    agent.subagentType = asString(item.taskType) ?? agent.subagentType;
+    agent.model = asString(item.model) ?? agent.model;
+    recordUsage(agent, `task:${itemId}`, item.usage);
+
+    const status = readStatus(item.taskStatus ?? item.status);
+    if (status === "completed" || status === "failed") {
+      settle(agent, status, at);
+    } else {
+      if (status === "running") agent.status = "running";
+      agent.finishedAt = null;
+      agent.latestActivity = "Running…";
+    }
+    if (!agent.handedBack.has(itemId)) setOutput(agent, asString(item.summary));
+
+    const workers = asRecord(item.workflow)?.agents;
+    if (!Array.isArray(workers)) return;
+    workers.forEach((raw: unknown, position) => {
+      const worker = asRecord(raw);
+      if (worker) this.applyWorker(agent, worker, position, at);
     });
   }
 
-  const topLevelAll = sortSubagents(
-    Array.from(summaryById.values()).filter((s) => s.parentId === null),
-  );
-  const topLevelCapped = capList(topLevelAll, LIMITS.maxTopLevel, false);
+  private applyWorker(
+    workflow: Agent,
+    worker: Record<string, unknown>,
+    position: number,
+    at: string | null,
+  ): void {
+    const id =
+      asString(worker.id) ??
+      asString(worker.agentId) ??
+      `${workflow.id}:agent:${Math.round(asNumber(worker.index) ?? position)}`;
+    const title = asString(worker.label) ?? asString(worker.name) ?? id;
+    const agent = this.ensureAgent(
+      id,
+      workflow,
+      "subagent",
+      title,
+      toIso(worker.startedAt) ?? at,
+    );
+    agent.title = title;
+    agent.subagentType = asString(worker.agentType) ?? agent.subagentType;
+    agent.model = asString(worker.model) ?? agent.model;
+    agent.reportedToolCalls =
+      asCount(worker.toolCalls) ?? agent.reportedToolCalls;
+    setPrompt(agent, asString(worker.promptPreview));
+    setOutput(
+      agent,
+      asString(worker.resultPreview) ??
+        asString(worker.error) ??
+        asString(worker.summary) ??
+        asString(worker.output),
+    );
+    recordUsage(agent, `worker:${id}`, {
+      ...asRecord(worker.tokens),
+      durationMs: worker.durationMs,
+    });
 
+    const status = readStatus(worker.state ?? worker.status);
+    if (status === "completed" || status === "failed") {
+      settle(agent, status, null);
+    } else if (status === "running") {
+      agent.status = "running";
+      agent.latestActivity = "Running…";
+    }
+  }
+
+  private applyReasoning(call: Call, event: ItemEvent): void {
+    const { item, itemId, at, started, completed } = event;
+    if (started && at) this.reasoningStartedAt.set(itemId, at);
+
+    const text = readReasoning(item);
+    const step = this.openTextStep(call, event, `reason:${itemId}`, text);
+    if (!step) return;
+    this.setThinking(call.agent, step, text!);
+    if (completed) {
+      const ms = elapsedMs(this.reasoningStartedAt.get(itemId) ?? null, at);
+      if (ms !== null) step.thinkingMs = ms;
+    }
+  }
+
+  private applyMessage(call: Call, event: ItemEvent): void {
+    const text = asString(event.item.text) ?? asString(event.item.content);
+    const step = this.openTextStep(call, event, `msg:${event.itemId}`, text);
+    if (step) this.setMessage(call, step, text!);
+  }
+
+  /** The step of a thought or a message; one that never got text has none. */
+  private openTextStep(
+    { agent, turnIndex }: Call,
+    { at, completed }: ItemEvent,
+    key: string,
+    text: string | null,
+  ): SubagentStep | null {
+    if (text !== null) {
+      const status = completed ? "completed" : "running";
+      return openStep(agent, key, turnIndex, at, status);
+    }
+    const step = agent.steps.get(key);
+    if (step && completed) step.status = "completed";
+    return null;
+  }
+
+  private applyToolCall(call: Call, event: ItemEvent): void {
+    const { agent, turnIndex } = call;
+    const { item, itemId, at, completed } = event;
+    const name = asString(item.tool) ?? asString(item.type);
+    if (name === null) return;
+    const reported = readStatus(
+      item.status ?? (completed ? "completed" : "running"),
+    );
+    const status = reported === "unknown" ? "completed" : reported;
+
+    const summary =
+      (name === "SubagentHandback" &&
+        this.applyHandback(call, itemId, readToolArguments(item), status)) ||
+      summarizeTool(item);
+    const output = readToolOutput(item);
+    const outputPreview =
+      output && agent.clip.text(output, LIMITS.maxToolOutputBytes);
+    const exitCode = asNumber(item.exitCode);
+
+    const step = openStep(agent, `tool:${itemId}`, turnIndex, at, status);
+    const [known] = step.toolCalls;
+    if (known) {
+      known.status = status;
+      known.summary = summary || known.summary;
+      known.outputPreview = outputPreview ?? known.outputPreview;
+      known.exitCode = exitCode ?? known.exitCode;
+      known.durationMs = elapsedMs(step.timestamp, at) ?? known.durationMs;
+    } else {
+      step.toolCalls.push({
+        id: itemId,
+        name,
+        summary,
+        status,
+        durationMs: null,
+        outputPreview,
+        exitCode,
+      });
+    }
+    agent.latestActivity = summary ? `${name} ${summary}` : name;
+  }
+
+  /**
+   * A Claude Code agent hands its result back through a tool; the message is
+   * the final output once that call succeeds. Returns the message's first line.
+   */
+  private applyHandback(
+    { id, agent }: Call,
+    itemId: string,
+    args: Record<string, unknown> | null,
+    status: SubagentToolCallStatus,
+  ): string | null {
+    const message = asString(args?.message);
+    if (status === "running") {
+      if (message) agent.handbackDrafts.set(itemId, message);
+    } else {
+      const result = message ?? agent.handbackDrafts.get(itemId) ?? null;
+      agent.handbackDrafts.delete(itemId);
+      if (status === "completed" && result !== null) {
+        setOutput(agent, result);
+        agent.handedBack.add(id);
+      }
+    }
+    const firstLine = message?.trim().split(/\r?\n/u)[0]!.trim();
+    return firstLine
+      ? truncateChars(firstLine, LIMITS.maxToolSummaryChars)
+      : null;
+  }
+
+  snapshot(): ReducedThreadEvents {
+    const agents = [...this.agents.values()];
+    const childrenOf = new Map<string | null, SubagentSummary[]>();
+    const summaries = agents.map((agent) => {
+      const summary = summarize(agent);
+      const siblings = childrenOf.get(summary.parentId);
+      if (siblings) siblings.push(summary);
+      else childrenOf.set(summary.parentId, [summary]);
+      return summary;
+    });
+
+    const details = new Map<string, SubagentDetail>();
+    agents.forEach(({ id, prompt, finalOutput, steps, clip }, position) => {
+      const summary = summaries[position]!;
+      const children = childrenOf.get(id) ?? [];
+      summary.childCount = children.length;
+      summary.runningChildCount = children.filter(
+        (child) => child.status === "running",
+      ).length;
+      details.set(id, {
+        summary,
+        prompt,
+        finalOutput,
+        steps: clip.list([...steps.values()], LIMITS.maxSteps, true),
+        children: clip.list(sortChildSubagents(children), LIMITS.maxChildren),
+        truncated: clip.truncated,
+      });
+    });
+
+    const topLevel = capList(
+      sortSubagents(childrenOf.get(null) ?? []),
+      LIMITS.maxTopLevel,
+    );
+    return {
+      summaries: topLevel.items,
+      details,
+      truncated: topLevel.truncated,
+    };
+  }
+}
+
+function summarize(agent: Agent): SubagentSummary {
+  const input = totalUsage(agent, "input");
+  const output = totalUsage(agent, "output");
+  const cacheRead = totalUsage(agent, "cacheRead");
+  let toolCallCount = 0;
+  for (const step of agent.steps.values()) toolCallCount += step.toolCalls.length;
   return {
-    summaries: topLevelCapped.items,
-    details,
-    truncated: topLevelCapped.truncated,
+    id: agent.id,
+    parentId: agent.parentId,
+    source: "bb-events",
+    kind: agent.kind,
+    title: truncateChars(agent.title, LIMITS.maxTitleChars),
+    subagentType: agent.subagentType,
+    model: agent.model,
+    status: agent.status,
+    startedAt: agent.startedAt,
+    finishedAt: agent.finishedAt,
+    durationMs:
+      totalUsage(agent, "durationMs") ??
+      elapsedMs(agent.startedAt, agent.finishedAt),
+    stepCount: agent.steps.size,
+    toolCallCount: Math.max(toolCallCount, agent.reportedToolCalls),
+    childCount: 0,
+    runningChildCount: 0,
+    latestActivity:
+      agent.latestActivity &&
+      truncateChars(agent.latestActivity, LIMITS.maxActivityChars),
+    tokens:
+      input === null && output === null && cacheRead === null
+        ? null
+        : { input, output, cacheRead },
+    callIds: [...agent.callIds],
   };
 }

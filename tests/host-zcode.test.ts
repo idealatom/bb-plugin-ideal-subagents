@@ -11,7 +11,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getZcodeSubagentDetail,
-  getZcodeWatchPaths,
   listZcodeSubagents,
 } from "../src/adapters/host-zcode.js";
 
@@ -220,7 +219,7 @@ describe("host-zcode adapter", () => {
     expect(detail!.finalOutput).toBeNull();
   });
 
-  it("handles parentSessionId cycles, short suffixes, invalid agentId, out-of-range timestamps, and getZcodeWatchPaths", async () => {
+  it("handles parentSessionId cycles, short suffixes, invalid agentId, out-of-range timestamps, and watches the thread's agents", async () => {
     const home = makeHome();
     const threadId = "bb-native-edge";
     const agentsDir = join(home, "cli", "agents", threadId);
@@ -253,9 +252,8 @@ describe("host-zcode adapter", () => {
       "utf8",
     );
 
-    expect(getZcodeWatchPaths(threadId, { homes: [home] })).toEqual([agentsDir]);
-
     const list = await listZcodeSubagents(threadId, { homes: [home] });
+    expect(list.watchPaths).toEqual([agentsDir]);
     // Cycle is broken cleanly, so at least one node surfaces as top-level with no crash
     expect(list.summaries.length).toBeGreaterThanOrEqual(1);
     const aSummary = list.summaries.find((s) => s.id === "agent_a1");
