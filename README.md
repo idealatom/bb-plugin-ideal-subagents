@@ -2,11 +2,26 @@
 
 # Ideal Subagents
 
-**See what every subagent in your [bb](https://getbb.app) thread is doing: its status, its work and its result, styled like the thread itself.**
-
-<img src="screenshots/overview.png" alt="A bb thread with four subagents on the left, and the Subagents tab on the right showing one of them at work: its thoughts, edits and a failed test run" width="100%">
+**Subagents in [bb](https://getbb.app) you can actually watch.**
 
 </div>
+
+On its own, bb shows subagents as a folded line in the thread. This plugin gives them a place in the side panel, much like Claude Code and Codex do in their own apps: who is running, what each one is doing right now, and what it came back with.
+
+<table>
+  <tr>
+    <th width="50%">bb on its own</th>
+    <th>With Ideal Subagents</th>
+  </tr>
+  <tr>
+    <td valign="top"><img src="screenshots/without.png" alt="A bb thread without the plugin: all that shows of four subagents is one grey line, Ran 4 subagents, 1 error"></td>
+    <td valign="top"><img src="screenshots/with.png" alt="The side panel with the plugin: a list of agents, and one of them at work with its thoughts, edits and a failed test run"></td>
+  </tr>
+  <tr>
+    <td valign="top">Four agents, one line. To see what one is doing, you unfold the line, then the agent, and its log opens in the middle of your conversation.</td>
+    <td valign="top">The same thread at the same moment. Every agent has its own live view, and the conversation stays where it is.</td>
+  </tr>
+</table>
 
 ## Install
 
@@ -36,6 +51,8 @@ The thread card and the Info tab list the agents with one status icon, how long 
 ### One click from the thread
 
 Click an agent in the thread to open it in the Subagents tab, instead of expanding it in place. While it works, you see its thoughts, commands and messages as they come.
+
+<img src="screenshots/overview.png" alt="A bb thread with four subagents on the left, and the Subagents tab on the right showing one of them at work: its thoughts, edits and a failed test run" width="100%">
 
 ### Result first, workers one level down
 
