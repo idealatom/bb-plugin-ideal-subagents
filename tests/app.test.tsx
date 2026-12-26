@@ -398,6 +398,34 @@ describe("app.tsx frontend slots", () => {
     }
   });
 
+  it("tells in both lists how long an agent ran and when it ended", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const [running, finished] = sampleListResult().subagents;
+    const minutesAgo = (n: number) =>
+      new Date(Date.now() - n * 60_000 - 1_000).toISOString();
+    const list = {
+      ...sampleListResult(),
+      subagents: [
+        { ...running!, startedAt: minutesAgo(3) },
+        { ...finished!, finishedAt: minutesAgo(125) },
+      ],
+    };
+    for (const section of [
+      app.threadContextCardSections.find((s) => s.id === "subagents")!,
+      app.threadInfoSections.find((s) => s.id === "subagents")!,
+    ]) {
+      const slot = renderSlot(
+        section,
+        { threadId: "thr_1", projectId: "proj_1", environment: null },
+        { rpc: { listSubagents: () => list } },
+      );
+      expect(await slot.findByText("1m 12s · 2h ago")).toBeTruthy();
+      expect(slot.getByTitle(/Ran 1m 12s, ended /)).toBeTruthy();
+      expect(slot.getByText(/^Running 3m/)).toBeTruthy();
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("draws the same status icon in the Context Card and the Info section", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const base = sampleListResult().subagents[1]!;

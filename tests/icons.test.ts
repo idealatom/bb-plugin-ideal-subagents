@@ -55,8 +55,7 @@ describe("BB icon names", () => {
       "app.tsx",
       "src/components/ActivityTimeline.tsx",
       "src/components/StatusIcon.tsx",
-      "src/components/SubagentsInfoSection.tsx",
-      "src/components/SubagentsContextCard.tsx",
+      "src/components/SubagentsSection.tsx",
       "src/components/SubagentsPanelTab.tsx",
       "src/components/TaskPromptViewer.tsx",
     ];

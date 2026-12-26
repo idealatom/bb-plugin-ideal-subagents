@@ -3,9 +3,11 @@ import {
   experimental_THREAD_INFO_SECTION_GROUPS,
 } from "@get-bb/plugin-sdk/app";
 import { validateSubagentTabTarget } from "./src/components/format.js";
-import { SubagentsContextCard } from "./src/components/SubagentsContextCard.js";
-import { SubagentsInfoSection } from "./src/components/SubagentsInfoSection.js";
 import { SubagentsPanelTab } from "./src/components/SubagentsPanelTab.js";
+import {
+  SubagentsContextCard,
+  SubagentsInfoSection,
+} from "./src/components/SubagentsSection.js";
 import { TaskPromptTab } from "./src/components/TaskPromptViewer.js";
 import { TimelineClicks } from "./src/components/TimelineClicks.js";
 import { useSubagentsList } from "./src/components/useSubagents.js";

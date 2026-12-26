@@ -11,7 +11,7 @@ Based on [Subagents Inspector](https://github.com/aggracer55/bb-plugin-subagents
 - **Click an agent in the thread** to open it in the Subagents tab instead of expanding it in place.
 - **Comment on an agent's text.** Selecting it opens bb's selection menu with the actions of your other plugins, and plugins that look for assistant messages on the page find it too.
 - **Workflows and nested subagents** open from their parent, with a filter for long worker lists.
-- **Thread card** lists four agents, with "N more" for the rest.
+- **Thread card and Info tab** list the agents with how long each worked and how long ago it ended ("1h 19m · 2h ago"), four or five at a time with "N more" for the rest.
 
 Everything stays hidden in threads without subagents. The plugin only reads; it never stops or messages an agent.
 
@@ -42,7 +42,7 @@ bb has no public API for these three, so an update of bb may break them without 
 
 - Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`TimelineClicks.tsx`).
 - The selection menu is opened through a callback read from React's data on the thread's newest message (`AgentMessage.tsx`).
-- The icon in the section heading is passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
+- The icon and the arrow in the section heading are passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
 
 ## Install
 
