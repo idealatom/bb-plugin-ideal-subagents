@@ -31,7 +31,6 @@ export default definePluginApp((app) => {
 
   app.slots.experimental_threadContextCardSection({
     id: "subagents",
-    title: "Subagents",
     group: experimental_THREAD_INFO_SECTION_GROUPS.related,
     order: 25,
     component: SubagentsContextCard,

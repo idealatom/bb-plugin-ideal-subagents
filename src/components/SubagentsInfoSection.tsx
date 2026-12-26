@@ -1,7 +1,6 @@
 import {
   experimental_InfoList as InfoList,
   experimental_InfoListRow as InfoListRow,
-  experimental_InfoSection as InfoSection,
   experimental_useAppPanel,
   type ExperimentalThreadInfoProps,
 } from "@get-bb/plugin-sdk/app";
@@ -13,6 +12,7 @@ import {
   formatTokensSummary,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
+import { SubagentsSection } from "./SubagentsSection.js";
 import { useSubagentsList } from "./useSubagents.js";
 
 function buildRowContext(item: SubagentSummary): string {
@@ -43,8 +43,7 @@ export function SubagentsInfoSection({ threadId }: ExperimentalThreadInfoProps) 
   const runningCount = items.filter((item) => item.status === "running").length;
 
   return (
-    <InfoSection
-      label="Subagents"
+    <SubagentsSection
       count={items.length}
       trailing={
         runningCount > 0 ? (
@@ -85,6 +84,6 @@ export function SubagentsInfoSection({ threadId }: ExperimentalThreadInfoProps) 
           );
         }}
       />
-    </InfoSection>
+    </SubagentsSection>
   );
 }

@@ -380,6 +380,24 @@ describe("app.tsx frontend slots", () => {
     expect(formatDuration(2_000, startedAt, "completed")).toBe("2s");
   });
 
+  it("heads the Context Card and the Info section with the same label and agent count", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    for (const section of [
+      app.threadContextCardSections.find((s) => s.id === "subagents")!,
+      app.threadInfoSections.find((s) => s.id === "subagents")!,
+    ]) {
+      const slot = renderSlot(
+        section,
+        { threadId: "thr_1", projectId: "proj_1", environment: null },
+        { rpc: { listSubagents: () => sampleListResult() } },
+      );
+      const heading = (await slot.findByText("Subagents")).closest("h3")!;
+      expect(heading.querySelector("svg, [data-icon]")).toBeTruthy();
+      expect(heading.parentElement!.textContent).toContain("2");
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("draws the same status icon in the Context Card and the Info section", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const base = sampleListResult().subagents[1]!;
