@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   experimental_Icon as BbIcon,
   experimental_InfoList as InfoList,
@@ -54,21 +55,29 @@ function describeWork(item: SubagentSummary): string {
   return parts.join(" · ");
 }
 
-/** "Running 3m 12s", or "1h 19m · 2h ago" with the exact end in the tooltip. */
+/**
+ * "Running 3m 12s", or how long it ran and, in a column of its own, how long
+ * ago it ended, with the exact time in the tooltip.
+ */
 function describeTime(
   item: SubagentSummary,
   now: number,
-): { text: string; tooltip: string } {
+): { label: ReactNode; tooltip: string } {
   const duration = formatDuration(item.durationMs, item.startedAt, item.status);
   if (item.status === "running") {
-    const text = duration ? `Running ${duration}` : "Running";
-    return { text, tooltip: text };
+    const label = duration ? `Running ${duration}` : "Running";
+    return { label, tooltip: label };
   }
   const ended = item.finishedAt ? new Date(item.finishedAt) : null;
   return {
-    text: [duration, ended && formatTimeAgo(ended, now)]
-      .filter(Boolean)
-      .join(" · "),
+    label: (
+      <>
+        {duration && <span>{duration}</span>}
+        {ended && (
+          <span className="min-w-15 text-right">{formatTimeAgo(ended, now)}</span>
+        )}
+      </>
+    ),
     tooltip: [
       duration && `Ran ${duration}`,
       ended &&
@@ -125,7 +134,7 @@ function SubagentsSection({
                     )}
                   </>
                 }
-                trailing={time.text}
+                trailing={time.label}
                 title={[item.title, time.tooltip].filter(Boolean).join("\n")}
                 onClick={() => {
                   panel.openTab({

@@ -13,10 +13,7 @@ import type {
   SubagentDetailResult,
   SubagentsListResult,
 } from "../src/types.js";
-import {
-  AgentMessage,
-  useSelectionActions,
-} from "../src/components/AgentMessage.js";
+import { AgentMessage } from "../src/components/AgentMessage.js";
 import { Duration } from "../src/components/Duration.js";
 import { formatDuration } from "../src/components/format.js";
 import { makePromptFilename } from "../src/components/TaskPromptViewer.js";
@@ -414,54 +411,15 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
-  it("hands text selected in a subagent's message to the thread's own selection menu", async () => {
-    const onSelectProse = vi.fn();
-    const HostMessage = (_props: { onSelectProse: typeof onSelectProse }) => (
-      <div data-markdown-preview="">Main thread message</div>
-    );
-    const Panel = ({ children }: { children: React.ReactNode }) => {
-      const container = React.useRef<HTMLDivElement>(null);
-      useSelectionActions("thr_1", container);
-      return <div ref={container}>{children}</div>;
-    };
+  it("marks an agent's message up like the thread's own, for plugins that look for those", () => {
     const view = render(
-      <>
-        <div data-timeline-row-list="top-level">
-          <div data-timeline-row-id="thr_1:assistant:m1">
-            <HostMessage onSelectProse={onSelectProse} />
-          </div>
-        </div>
-        <Panel>
-          <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />
-        </Panel>
-        <p>{" "}</p>
-        <p>Below the message</p>
-      </>,
+      <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />,
     );
-    const rect = new DOMRect(10, 20, 80, 16);
-    Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
     const message = view.getByText("Agent result");
-    window.getSelection()!.selectAllChildren(message);
-    fireEvent.pointerUp(document.body, { clientX: 40, clientY: 30 });
-    await waitFor(() => {
-      expect(onSelectProse).toHaveBeenCalledWith(
-        expect.objectContaining({ text: "Agent result", rect }),
-      );
-    });
-
-    // Dragged past the end, still only the message's text; then into other text.
-    const range = document.createRange();
-    range.setStart(message, 0);
-    range.setEndBefore(view.getByText("Below the message"));
-    window.getSelection()!.removeAllRanges();
-    window.getSelection()!.addRange(range);
-    fireEvent.pointerUp(message);
-    await waitFor(() => expect(onSelectProse).toHaveBeenCalledTimes(2));
-
-    range.setEndAfter(view.getByText("Below the message"));
-    fireEvent.pointerUp(message);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(onSelectProse).toHaveBeenCalledTimes(2);
+    expect(message.closest('[data-timeline-row-id="thr_1:assistant:sub-1"]')).toBeTruthy();
+    expect(
+      message.closest('[data-message-column="assistant"] > [data-sidebar-swipe-selectable="true"]'),
+    ).toBeTruthy();
   });
 
   it("counts a live agent's time from its start, not from its last progress report", () => {
@@ -522,7 +480,8 @@ describe("app.tsx frontend slots", () => {
         { threadId: "thr_1", projectId: "proj_1", environment: null },
         { rpc: { listSubagents: () => list } },
       );
-      expect(await slot.findByText("1m 12s · 2h ago")).toBeTruthy();
+      expect(await slot.findByText("1m 12s")).toBeTruthy();
+      expect(slot.getByText("2h ago")).toBeTruthy();
       expect(slot.getByTitle(/Ran 1m 12s, ended /)).toBeTruthy();
       expect(slot.getByText(/^Running 3m/)).toBeTruthy();
       slot.lifecycle.unmount();

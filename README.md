@@ -9,9 +9,9 @@ Based on [Subagents Inspector](https://github.com/aggracer55/bb-plugin-subagents
 - **One status everywhere.** The thread card, the Info tab and the Subagents tab use the same icon: running, done, failed or unknown. A background agent stays running until its own task ends, not when the call that launched it returns.
 - **Result first.** Once an agent finishes, its activity folds under "Worked for …" and the final output is what you see. Unfold it for thoughts, commands and messages, drawn like bb's own timeline.
 - **Click an agent in the thread** to open it in the Subagents tab instead of expanding it in place.
-- **Comment on an agent's text.** Selecting it opens bb's selection menu with the actions of your other plugins, and plugins that look for assistant messages on the page find it too.
+- **Your other plugins see an agent's text.** It is marked up like an assistant message, so plugins that look for those on the page (annotations, tables, commit links) work on it too. bb's own selection menu does not open there.
 - **Workflows and nested subagents** open from their parent, with a filter for long worker lists.
-- **Thread card and Info tab** list the agents with how long each worked and how long ago it ended ("1h 19m · 2h ago"), four or five at a time with "N more" for the rest.
+- **Thread card and Info tab** list the agents with how long each worked and how long ago it ended ("1h 19m", "2h ago"), four or five at a time with "N more" for the rest.
 
 Everything stays hidden in threads without subagents. The plugin only reads; it never stops or messages an agent.
 
@@ -38,10 +38,9 @@ Settings → Installed plugins → Ideal Subagents, or `bb plugin config ideal-s
 
 ## What relies on bb internals
 
-bb has no public API for these three, so an update of bb may break them without affecting the rest:
+bb has no public API for these two, so an update of bb may break them without affecting the rest:
 
 - Clicks on an agent in the thread are recognised by the `data-timeline-row-id` of its row (`VisibleThread.tsx`).
-- The selection menu is opened through a callback read from React's data on the thread's newest message (`AgentMessage.tsx`). Actions that take the selected text get the agent's; those that act on a message as a whole, like "Reply in side chat" and "Trace this turn", get that newest message of the thread instead.
 - The icon and the arrow in the section heading are passed as part of its label, which bb types as plain text (`SubagentsSection.tsx`).
 
 ## Install

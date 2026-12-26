@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   experimental_Icon as BbIcon,
   experimental_useFixedTabTarget,
   experimental_useTabVisible,
 } from "@get-bb/plugin-sdk/app";
 import type { SubagentSummary } from "../types.js";
-import { useSelectionActions } from "./AgentMessage.js";
 import { cn } from "./cn.js";
 import { Duration } from "./Duration.js";
 import {
@@ -74,8 +73,6 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
     experimental_useFixedTabTarget<SubagentTabTarget>(TARGETED_TAB_REF);
   /** The chosen agent, then each one opened from the one before it. */
   const [trail, setTrail] = useState<{ id: string; title: string }[]>([]);
-  const content = useRef<HTMLDivElement>(null);
-  useSelectionActions(threadId, content);
 
   const list = useSubagentsList(threadId);
   const subagents = list.data?.subagents ?? [];
@@ -180,7 +177,7 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
         </div>
       )}
 
-      <div ref={content} className="flex-1 space-y-4 overflow-y-auto p-3">
+      <div className="flex-1 space-y-4 overflow-y-auto p-3">
         {error && (
           <div className="flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
             <span>{error}</span>
