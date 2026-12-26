@@ -274,6 +274,8 @@ describe("app.tsx frontend slots", () => {
           "thr_1:delegation:call-1",
           "thr_1:command:call-2",
           "thr_2:delegation:call-3",
+          // "Ran 2 subagents", which unfolds into them.
+          "thr_1:turn-1:work-summary:thr_1:delegation:call-1",
         ].map((id) => (
           <div key={id} data-timeline-row-id={id}>
             <button type="button" aria-expanded={false} onClick={expandInPlace}>
@@ -301,8 +303,9 @@ describe("app.tsx frontend slots", () => {
 
     fireEvent.click(rows.getByText("thr_1:command:call-2"));
     fireEvent.click(rows.getByText("thr_2:delegation:call-3"));
+    fireEvent.click(rows.getByText(/work-summary/));
     expect(openTab).toHaveBeenCalledTimes(1);
-    expect(expandInPlace).toHaveBeenCalledTimes(2);
+    expect(expandInPlace).toHaveBeenCalledTimes(3);
     slot.lifecycle.unmount();
   });
 

@@ -12,8 +12,8 @@ function subagentCallId(
     .closest("button[aria-expanded]")
     ?.closest<HTMLElement>("[data-timeline-row-id]");
   const rowId = row?.dataset.timelineRowId;
-  if (!rowId?.startsWith(`${threadId}:`)) return null;
-  return rowId.match(/:delegation:([^:]+)$/)?.[1] ?? null;
+  const prefix = `${threadId}:delegation:`;
+  return rowId?.startsWith(prefix) ? rowId.slice(prefix.length) : null;
 }
 
 /**
