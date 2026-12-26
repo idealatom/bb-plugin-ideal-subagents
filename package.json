@@ -28,7 +28,7 @@
   },
   "bb": {
     "name": "Ideal Subagents",
-    "description": "See what every subagent is doing: status, activity and result, styled like the thread itself. Click one in the thread to open it, and comment on its text.",
+    "description": "See what every subagent is doing: status, activity and result, styled like the thread itself. Click one in the thread to open it.",
     "branding": {
       "icon": "Bot"
     },

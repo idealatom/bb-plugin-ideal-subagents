@@ -9,7 +9,7 @@ Based on [Subagents Inspector](https://github.com/aggracer55/bb-plugin-subagents
 - **One status everywhere.** The thread card, the Info tab and the Subagents tab use the same icon: running, done, failed or unknown. A background agent stays running until its own task ends, not when the call that launched it returns.
 - **Result first.** Once an agent finishes, its activity folds under "Worked for …" and the final output is what you see. Unfold it for thoughts, commands and messages, drawn like bb's own timeline.
 - **Click an agent in the thread** to open it in the Subagents tab instead of expanding it in place.
-- **Your other plugins see an agent's text.** It is marked up like an assistant message, so plugins that look for those on the page (annotations, tables, commit links) work on it too. bb's own selection menu does not open there.
+- **Table buttons and commit links** that your other plugins add to assistant messages appear in an agent's messages too.
 - **Workflows and nested subagents** open from their parent, with a filter for long worker lists.
 - **Thread card and Info tab** list the agents with how long each worked and how long ago it ended ("1h 19m", "2h ago"), four or five at a time with "N more" for the rest.
 

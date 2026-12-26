@@ -411,14 +411,10 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
-  it("marks an agent's message up like the thread's own, for plugins that look for those", () => {
-    const view = render(
-      <AgentMessage threadId="thr_1" messageId="sub-1" content="Agent result" />,
-    );
-    const message = view.getByText("Agent result");
-    expect(message.closest('[data-timeline-row-id="thr_1:assistant:sub-1"]')).toBeTruthy();
+  it("lets plugins that add to assistant messages find an agent's", () => {
+    const view = render(<AgentMessage content="Agent result" />);
     expect(
-      message.closest('[data-message-column="assistant"] > [data-sidebar-swipe-selectable="true"]'),
+      view.getByText("Agent result").closest('[data-message-column="assistant"]'),
     ).toBeTruthy();
   });
 

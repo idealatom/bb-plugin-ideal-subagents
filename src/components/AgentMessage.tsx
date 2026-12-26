@@ -1,28 +1,13 @@
 import { Markdown } from "@get-bb/plugin-sdk/app";
 
 /**
- * A subagent's message, marked up like an assistant message of bb's timeline so
- * plugins that look for those (annotations, tables, commit links) find it too.
+ * A subagent's message. Plugins that add to the text of assistant messages
+ * (table buttons, commit links) know it by `data-message-column`.
  */
-export function AgentMessage({
-  threadId,
-  messageId,
-  content,
-}: {
-  threadId: string;
-  messageId: string;
-  content: string;
-}) {
+export function AgentMessage({ content }: { content: string }) {
   return (
-    <div
-      data-timeline-row-id={`${threadId}:assistant:${messageId}`}
-      className="text-sm text-foreground"
-    >
-      <div data-message-column="assistant">
-        <div data-sidebar-swipe-selectable="true">
-          <Markdown content={content} />
-        </div>
-      </div>
+    <div data-message-column="assistant" className="text-sm text-foreground">
+      <Markdown content={content} />
     </div>
   );
 }

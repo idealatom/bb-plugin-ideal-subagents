@@ -125,18 +125,16 @@ function Children({
 }
 
 function FinalOutput({
-  threadId,
   summary,
   content,
 }: {
-  threadId: string;
   summary: SubagentSummary;
   content: string;
 }) {
   const panel = experimental_useAppPanel();
   return (
     <div>
-      <AgentMessage threadId={threadId} messageId={summary.id} content={content} />
+      <AgentMessage content={content} />
       <div className="mt-2 flex select-none items-center gap-3 text-xs text-subtle-foreground">
         <button
           type="button"
@@ -173,11 +171,9 @@ function FinalOutput({
 
 /** Everything about one agent; give it a `key` so another one starts folded. */
 export function SubagentDetailView({
-  threadId,
   detail,
   onOpenChild,
 }: {
-  threadId: string;
   detail: SubagentDetail;
   onOpenChild: (child: SubagentSummary) => void;
 }) {
@@ -198,19 +194,12 @@ export function SubagentDetailView({
       {children.length > 0 && <Children detail={detail} onOpen={onOpenChild} />}
       {steps.length > 0 && (
         <ActivityTimeline
-          threadId={threadId}
           detail={detail}
           autoExpandThinking={values?.autoExpandThinking}
           hiddenText={finalOutput}
         />
       )}
-      {finalOutput && (
-        <FinalOutput
-          threadId={threadId}
-          summary={summary}
-          content={finalOutput}
-        />
-      )}
+      {finalOutput && <FinalOutput summary={summary} content={finalOutput} />}
     </>
   );
 }

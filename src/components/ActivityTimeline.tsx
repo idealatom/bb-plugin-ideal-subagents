@@ -187,12 +187,10 @@ function ToolRow({ toolCall }: { toolCall: SubagentToolCall }) {
 
 /** Steps as a finished or live turn: "Worked for 26m 36s", folded once done. */
 export function ActivityTimeline({
-  threadId,
   detail,
   autoExpandThinking,
   hiddenText,
 }: {
-  threadId: string;
   detail: SubagentDetail;
   /** The setting: "latest", "all", or closed for anything else. */
   autoExpandThinking: unknown;
@@ -290,11 +288,7 @@ export function ActivityTimeline({
             ))}
             {step.text && step.text !== hiddenText && (
               <div className="my-2">
-                <AgentMessage
-                  threadId={threadId}
-                  messageId={`${summary.id}:${step.turnIndex}-${step.index}`}
-                  content={step.text}
-                />
+                <AgentMessage content={step.text} />
               </div>
             )}
           </div>

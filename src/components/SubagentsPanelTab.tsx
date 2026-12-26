@@ -203,7 +203,6 @@ function SubagentsPanel({ threadId }: { threadId: string }) {
         {detail && (
           <SubagentDetailView
             key={detail.summary.id}
-            threadId={threadId}
             detail={detail}
             onOpenChild={(child) =>
               setTrail([...trail.slice(0, -1), detail.summary, child])
