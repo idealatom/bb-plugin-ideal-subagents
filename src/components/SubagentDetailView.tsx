@@ -1,12 +1,12 @@
 import { useState } from "react";
 import {
+  Markdown,
   experimental_Icon as BbIcon,
   experimental_useAppPanel,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type { SubagentDetail, SubagentSummary } from "../types.js";
 import { ActivityTimeline, TimelineRow } from "./ActivityTimeline.js";
-import { AgentMessage } from "./AgentMessage.js";
 import { Duration } from "./Duration.js";
 import {
   TASK_PROMPT_TAB_REF,
@@ -134,7 +134,9 @@ function FinalOutput({
   const panel = experimental_useAppPanel();
   return (
     <div>
-      <AgentMessage content={content} />
+      <div className="text-sm text-foreground">
+        <Markdown content={content} />
+      </div>
       <div className="mt-2 flex select-none items-center gap-3 text-xs text-subtle-foreground">
         <button
           type="button"

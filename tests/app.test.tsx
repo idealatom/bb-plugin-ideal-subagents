@@ -13,7 +13,6 @@ import type {
   SubagentDetailResult,
   SubagentsListResult,
 } from "../src/types.js";
-import { AgentMessage } from "../src/components/AgentMessage.js";
 import { Duration } from "../src/components/Duration.js";
 import { formatDuration } from "../src/components/format.js";
 import { makePromptFilename } from "../src/components/TaskPromptViewer.js";
@@ -409,13 +408,6 @@ describe("app.tsx frontend slots", () => {
     expect(slot.getByText("loud.json").closest("button")).toBeTruthy();
     expect(slot.getByText("silent.json").closest("button")).toBeNull();
     slot.lifecycle.unmount();
-  });
-
-  it("lets plugins that add to assistant messages find an agent's", () => {
-    const view = render(<AgentMessage content="Agent result" />);
-    expect(
-      view.getByText("Agent result").closest('[data-message-column="assistant"]'),
-    ).toBeTruthy();
   });
 
   it("counts a live agent's time from its start, not from its last progress report", () => {

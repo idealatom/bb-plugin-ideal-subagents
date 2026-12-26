@@ -5,7 +5,6 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { cn } from "./cn.js";
 import type { SubagentDetail, SubagentToolCall } from "../types.js";
-import { AgentMessage } from "./AgentMessage.js";
 import { Duration } from "./Duration.js";
 import { formatDuration } from "./format.js";
 
@@ -287,8 +286,8 @@ export function ActivityTimeline({
               <ToolRow key={toolCall.id} toolCall={toolCall} />
             ))}
             {step.text && step.text !== hiddenText && (
-              <div className="my-2">
-                <AgentMessage content={step.text} />
+              <div className="my-2 text-sm text-foreground">
+                <Markdown content={step.text} />
               </div>
             )}
           </div>
