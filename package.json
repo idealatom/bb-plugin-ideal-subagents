@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-ideal-subagents",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -11,11 +11,14 @@
     "bb-plugin",
     "subagents",
     "workflows",
+    "side-panel",
     "reasoning",
+    "claude-code",
+    "codex",
     "antigravity",
     "opencode",
-    "claude-code",
-    "codex"
+    "kimi-code",
+    "zcode"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -28,7 +31,7 @@
   },
   "bb": {
     "name": "Ideal Subagents",
-    "description": "See what every subagent is doing: status, activity and result, styled like the thread itself. Click one in the thread to open it.",
+    "description": "Watch every subagent in the side panel: who is running, what each one is doing, and what it came back with.",
     "branding": {
       "icon": "Bot"
     },
@@ -37,6 +40,17 @@
     "app": "./app.tsx",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "thread-content",
+    "secondaryCategories": [
+      "agents-and-providers"
+    ],
+    "screenshots": [
+      "./screenshots/overview.png",
+      "./screenshots/thread-card.png",
+      "./screenshots/finished-agent.png"
     ]
   },
   "dependencies": {
