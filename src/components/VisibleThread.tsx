@@ -6,12 +6,13 @@ import { useSubagentsList } from "./useSubagents.js";
 
 /** The launching call's id when `target` is in the header of a subagent's row. */
 function subagentCallId(target: Element, threadId: string): string | null {
-  const row = target
-    .closest("button[aria-expanded]")
-    ?.closest<HTMLElement>("[data-timeline-row-id]");
+  const row = target.closest<HTMLElement>("[data-timeline-row-id]");
   const rowId = row?.dataset.timelineRowId;
   const prefix = `${threadId}:delegation:`;
-  return rowId?.startsWith(prefix) ? rowId.slice(prefix.length) : null;
+  if (!rowId?.startsWith(prefix)) return null;
+  // Until the agent's first step the row has no toggle: it is all header.
+  const header = row?.querySelector("button[aria-expanded]") ?? row;
+  return header?.contains(target) ? rowId.slice(prefix.length) : null;
 }
 
 /**
@@ -48,7 +49,8 @@ export function VisibleThread({ threadId }: { threadId: string }) {
         tab: SUBAGENTS_TAB_REF,
         target: { subagentId },
       });
-      if (!opened) return;
+      // bb unfolds the row of the agent at work by itself: let it fold that.
+      if (!opened || target.closest('button[aria-expanded="true"]')) return;
       event.preventDefault();
       event.stopPropagation();
     };

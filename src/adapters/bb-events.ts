@@ -212,9 +212,10 @@ export class SubagentReducer {
   }
 
   /**
-   * The call that an item belongs to: the one it began under. bb names a later
-   * one once the agent got another message, and may never show that call itself,
-   * so this is also how such a call turns out to be the agent's.
+   * The call that an item belongs to: the one it began under. bb forgets a
+   * call's id after 1024 newer items in the thread and gives it a new one that
+   * no item has (get-bb/bb#10462). An item that began under the old id and goes
+   * on under the new one shows that both are the same agent's.
    */
   private callOf(itemId: string, parentId: string | undefined): Call | undefined {
     const began = this.callByItem.get(itemId);

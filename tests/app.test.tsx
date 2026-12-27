@@ -305,6 +305,50 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
+  it("opens an agent that has no steps yet, and folds the row that bb unfolded for one at work", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const openTab = vi.fn((_: unknown) => true);
+    const toggle = vi.fn();
+    const rows = render(
+      <>
+        <div data-timeline-row-id="thr_1:delegation:new">
+          <span>No steps yet</span>
+        </div>
+        <div data-timeline-row-id="thr_1:delegation:busy">
+          <button type="button" aria-expanded={true} onClick={toggle}>
+            At work
+          </button>
+          <p>Its output</p>
+          <div data-timeline-row-id="thr_1:command:step">
+            <button type="button" aria-expanded={false} onClick={toggle}>
+              Its step
+            </button>
+          </div>
+        </div>
+      </>,
+    );
+    const slot = renderSlot(
+      app.threadHeaderRows.find((s) => s.id === "visible-thread")!,
+      { threadId: "thr_1", projectId: "proj_1", environment: null },
+      { experimental_panel: { openTab } },
+    );
+    fireEvent.click(rows.getByText("No steps yet"));
+    expect(openTab).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { subagentId: "new" } }),
+    );
+    fireEvent.click(rows.getByText("At work"));
+    expect(openTab).toHaveBeenLastCalledWith(
+      expect.objectContaining({ target: { subagentId: "busy" } }),
+    );
+    expect(toggle).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(rows.getByText("Its output"));
+    fireEvent.click(rows.getByText("Its step"));
+    expect(openTab).toHaveBeenCalledTimes(2);
+    expect(toggle).toHaveBeenCalledTimes(2);
+    slot.lifecycle.unmount();
+  });
+
   it("opens a running agent clicked above the composer, and leaves the rest of that strip to bb", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const openTab = vi.fn(() => true);
