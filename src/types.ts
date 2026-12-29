@@ -102,11 +102,23 @@ export const subagentStepSchema = z
   .strict();
 export type SubagentStep = z.infer<typeof subagentStepSchema>;
 
+/** One run of an agent, from what it was told to what it came back with. */
+export const subagentTurnSchema = z
+  .object({
+    index: z.number().int().positive(),
+    prompt: z.string().nullable(),
+    startedAt: z.string().nullable(),
+    durationMs: z.number().int().nonnegative().nullable(),
+    finalOutput: z.string().nullable(),
+  })
+  .strict();
+export type SubagentTurn = z.infer<typeof subagentTurnSchema>;
+
 export const subagentDetailSchema = z
   .object({
     summary: subagentSummarySchema,
-    prompt: z.string().nullable(),
-    finalOutput: z.string().nullable(),
+    turns: z.array(subagentTurnSchema).min(1),
+    /** Of all turns; each names its own. */
     steps: z.array(subagentStepSchema),
     children: z.array(subagentSummarySchema),
   })

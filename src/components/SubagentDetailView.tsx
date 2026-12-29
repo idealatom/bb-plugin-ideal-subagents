@@ -5,12 +5,18 @@ import {
   experimental_useAppPanel,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
-import type { SubagentDetail, SubagentSummary } from "../types.js";
+import type {
+  SubagentDetail,
+  SubagentSummary,
+  SubagentTurn,
+} from "../types.js";
 import { ActivityTimeline, TimelineRow } from "./ActivityTimeline.js";
+import { cn } from "./cn.js";
+import { CopyButton, QUIET_BUTTON } from "./CopyButton.js";
 import {
   TASK_PROMPT_TAB_REF,
-  copyWithToast,
   formatCompactCount,
+  isTurnRunning,
   totalTokens,
 } from "./format.js";
 import { StatusIcon } from "./StatusIcon.js";
@@ -38,7 +44,7 @@ function Stat({
 }
 
 /** Who the agent is, and beside it how much it did; its time heads the activity. */
-function Header({ summary }: { summary: SubagentSummary }) {
+function Header({ detail: { summary, turns } }: { detail: SubagentDetail }) {
   const { title, subagentType, model, toolCallCount, tokens } = summary;
   const tokenCount = totalTokens(tokens);
   const tokenParts = [
@@ -65,6 +71,7 @@ function Header({ summary }: { summary: SubagentSummary }) {
         </div>
       </div>
       <dl className="flex shrink-0 gap-5">
+        {turns.length > 1 && <Stat value={String(turns.length)} unit="turns" />}
         {toolCallCount > 0 && (
           <Stat
             value={formatCompactCount(toolCallCount)}
@@ -147,9 +154,11 @@ function Children({
 
 function FinalOutput({
   summary,
+  turn,
   content,
 }: {
   summary: SubagentSummary;
+  turn: SubagentTurn;
   content: string;
 }) {
   const panel = experimental_useAppPanel();
@@ -158,15 +167,8 @@ function FinalOutput({
       <div className="text-sm text-foreground">
         <Markdown content={content} />
       </div>
-      <div className="mt-2 flex select-none items-center gap-3 text-xs text-subtle-foreground">
-        <button
-          type="button"
-          onClick={() => void copyWithToast(content, "output")}
-          className="inline-flex items-center gap-1 hover:text-foreground"
-        >
-          <BbIcon name="Copy" className="size-3" />
-          <span>Copy</span>
-        </button>
+      <div className="-mx-1.5 mt-2 flex select-none items-center gap-1 text-subtle-foreground">
+        <CopyButton text={content} what="output" labelled />
         <button
           type="button"
           onClick={() =>
@@ -176,19 +178,73 @@ function FinalOutput({
                 subagentId: summary.id,
                 title: summary.title,
                 section: "output",
+                turn: turn.index,
               },
-              title: makePromptFilename(summary.title, "output"),
+              title: makePromptFilename(summary.title, "output", turn.index),
             })
           }
           title="Open Final output in new tab"
           aria-label="Open Final output in new tab"
-          className="inline-flex items-center gap-1 hover:text-foreground"
+          className={QUIET_BUTTON}
         >
           <span>.md</span>
           <BbIcon name="ArrowUpRight" className="size-3" />
         </button>
       </div>
     </div>
+  );
+}
+
+/** What the agent was told, what it did, and what it came back with; one of several turns folds. */
+function Turn({ detail, turn }: { detail: SubagentDetail; turn: SubagentTurn }) {
+  const { values } = useSettings();
+  const { summary, turns } = detail;
+  const [open, setOpen] = useState(true);
+  // A live turn's latest message is still activity, not its result.
+  const finalOutput = isTurnRunning(detail, turn) ? null : turn.finalOutput;
+  return (
+    <>
+      {turns.length > 1 && (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="flex w-full cursor-pointer items-center gap-1 text-left text-xs text-subtle-foreground hover:text-foreground"
+        >
+          <span>Turn {turn.index}</span>
+          <BbIcon
+            name="ChevronRight"
+            aria-hidden
+            className={cn(
+              "size-3 shrink-0 transition-[rotate] duration-200 ease-out",
+              open && "rotate-90",
+            )}
+          />
+          <span className="ml-1 h-px flex-1 bg-border-seam" />
+        </button>
+      )}
+      {open && (
+        <>
+          {turn.prompt && (
+            <TaskPromptSection
+              subagentId={summary.id}
+              title={summary.title}
+              turn={turn.index}
+              prompt={turn.prompt}
+            />
+          )}
+          <ActivityTimeline
+            detail={detail}
+            turn={turn}
+            autoExpandThinking={values?.autoExpandThinking}
+            hiddenText={finalOutput}
+          />
+          {finalOutput && (
+            <FinalOutput summary={summary} turn={turn} content={finalOutput} />
+          )}
+        </>
+      )}
+    </>
   );
 }
 
@@ -200,29 +256,15 @@ export function SubagentDetailView({
   detail: SubagentDetail;
   onOpenChild: (child: SubagentSummary) => void;
 }) {
-  const { values } = useSettings();
-  const { summary, prompt, children, steps } = detail;
-  // A live agent's latest message is still activity, not its result.
-  const finalOutput = summary.status === "running" ? null : detail.finalOutput;
   return (
     <>
-      <Header summary={summary} />
-      {prompt && (
-        <TaskPromptSection
-          subagentId={summary.id}
-          title={summary.title}
-          prompt={prompt}
-        />
+      <Header detail={detail} />
+      {detail.children.length > 0 && (
+        <Children detail={detail} onOpen={onOpenChild} />
       )}
-      {children.length > 0 && <Children detail={detail} onOpen={onOpenChild} />}
-      {steps.length > 0 && (
-        <ActivityTimeline
-          detail={detail}
-          autoExpandThinking={values?.autoExpandThinking}
-          hiddenText={finalOutput}
-        />
-      )}
-      {finalOutput && <FinalOutput summary={summary} content={finalOutput} />}
+      {detail.turns.map((turn) => (
+        <Turn key={turn.index} detail={detail} turn={turn} />
+      ))}
     </>
   );
 }

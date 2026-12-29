@@ -1,9 +1,10 @@
-import {
-  experimental_copyToClipboard,
-  type JsonValue,
-} from "@get-bb/plugin-sdk/app";
-import { toast } from "sonner";
-import type { SubagentStatus, SubagentTokens } from "../types.js";
+import type { JsonValue } from "@get-bb/plugin-sdk/app";
+import type {
+  SubagentDetail,
+  SubagentStatus,
+  SubagentTokens,
+  SubagentTurn,
+} from "../types.js";
 
 export interface SubagentTabTarget {
   [key: string]: JsonValue;
@@ -33,6 +34,7 @@ interface TaskPromptTabParams {
   subagentId: string;
   title: string;
   section: "prompt" | "output";
+  turn: number;
 }
 
 export function parseTaskPromptTabParams(
@@ -49,6 +51,7 @@ export function parseTaskPromptTabParams(
     subagentId: obj.subagentId,
     title: typeof obj.title === "string" ? obj.title : "",
     section: obj.section === "output" ? "output" : "prompt",
+    turn: typeof obj.turn === "number" ? obj.turn : 1,
   };
 }
 
@@ -57,6 +60,14 @@ export const TASK_PROMPT_TAB_REF = {
   context: { kind: "thread" as const },
   availability: "action" as const,
 };
+
+/** Only the latest turn of an agent at work still runs. */
+export function isTurnRunning(
+  { summary, turns }: SubagentDetail,
+  { index }: SubagentTurn,
+): boolean {
+  return summary.status === "running" && index === turns.length;
+}
 
 export function formatDuration(
   durationMs: number | null,
@@ -102,14 +113,6 @@ export function formatCompactCount(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(value);
-}
-
-export async function copyWithToast(text: string, what: string): Promise<void> {
-  if (await experimental_copyToClipboard({ text })) {
-    toast.success(`Copied ${what} to clipboard`);
-  } else {
-    toast.error(`Failed to copy ${what}`);
-  }
 }
 
 export function totalTokens(tokens: SubagentTokens | null): number {

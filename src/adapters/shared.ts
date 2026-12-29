@@ -4,6 +4,7 @@ import {
   type SubagentDetail,
   type SubagentStatus,
   type SubagentSummary,
+  type SubagentTurn,
 } from "../types.js";
 
 export interface HostListResult {
@@ -20,6 +21,15 @@ export interface HostDetailResult {
 
 export function emptyList(watchPaths: string[] = []): HostListResult {
   return { summaries: [], watchPaths, warning: null };
+}
+
+/** The turns of an agent that ran once, as its summary has it. */
+export function onlyTurn(
+  { startedAt, durationMs }: SubagentSummary,
+  prompt: string | null,
+  finalOutput: string | null,
+): SubagentTurn[] {
+  return [{ index: 1, prompt, startedAt, durationMs, finalOutput }];
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {

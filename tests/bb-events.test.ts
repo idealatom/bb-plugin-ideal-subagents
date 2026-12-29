@@ -133,7 +133,7 @@ describe("bb-events adapter", () => {
 
     const detail = res.details.get(summary.id);
     expect(detail).toBeDefined();
-    expect(detail!.finalOutput).toContain("Auth tokens refresh automatically.");
+    expect(detail!.turns.at(-1)!.finalOutput).toContain("Auth tokens refresh automatically.");
     expect(detail!.steps.flatMap((s) => s.toolCalls)).toHaveLength(1);
     expect(detail!.steps.flatMap((s) => s.toolCalls)[0]!.name).toBe("webFetch");
   });
@@ -255,7 +255,7 @@ describe("bb-events adapter", () => {
     expect(detail.steps.some((s) => s.turnIndex === 1)).toBe(true);
     expect(detail.steps.some((s) => s.turnIndex === 2)).toBe(true);
     expect(detail.steps.some((s) => s.thinking?.includes("Inspecting src/renderer.ts"))).toBe(true);
-    expect(detail.finalOutput).toContain("Second check clean.");
+    expect(detail.turns.at(-1)!.finalOutput).toContain("Second check clean.");
   });
 
   it("attaches nested depth-2 delegations to parent children instead of top-level summaries", () => {
@@ -322,7 +322,7 @@ describe("bb-events adapter", () => {
 
     const nestedDetail = res.details.get("ref-nested")!;
     expect(nestedDetail.summary.parentId).toBe("ref-top");
-    expect(nestedDetail.finalOutput).toBe("No vulns");
+    expect(nestedDetail.turns.at(-1)!.finalOutput).toBe("No vulns");
   });
 
   it("parses real SDK workflow.agents shape (index/state/resultPreview), maps interrupted/killed statuses, and avoids double-counting cumulative usage", () => {
@@ -438,7 +438,7 @@ describe("bb-events adapter", () => {
     expect(batch0.summary.status).toBe("completed");
     expect(batch0.summary.toolCallCount).toBe(3);
     expect(batch0.summary.tokens?.total).toBe(600);
-    expect(batch0.finalOutput).toBe("Batch 0 OK");
+    expect(batch0.turns.at(-1)!.finalOutput).toBe("Batch 0 OK");
 
     const wsSummary = res.summaries.find((s) => s.id === "ref-ws")!;
     expect(wsSummary.status).toBe("failed");
@@ -541,7 +541,7 @@ describe("bb-events adapter", () => {
 
     const res = reduceThreadEvents(events);
     const detail = res.details.get("ref-hb")!;
-    expect(detail.finalOutput).toBe(report);
+    expect(detail.turns.at(-1)!.finalOutput).toBe(report);
   });
 
   it("ignores empty SubagentHandback message and keeps normal delegation summary", () => {
@@ -582,7 +582,7 @@ describe("bb-events adapter", () => {
     ];
 
     const res = reduceThreadEvents(events);
-    expect(res.details.get("ref-empty-hb")!.finalOutput).toBe(
+    expect(res.details.get("ref-empty-hb")!.turns.at(-1)!.finalOutput).toBe(
       "Normal fallback summary",
     );
   });
@@ -639,7 +639,7 @@ describe("bb-events adapter", () => {
     ];
 
     const res = reduceThreadEvents(events);
-    expect(res.details.get("bg-top-hb")!.finalOutput).toBe("Final report v2");
+    expect(res.details.get("bg-top-hb")!.turns.at(-1)!.finalOutput).toBe("Final report v2");
   });
 
   it("keeps SubagentHandback report over subsequent agentMessage/delta in the same turn, resets on next turn, and ignores failed handback", () => {
@@ -714,7 +714,7 @@ describe("bb-events adapter", () => {
 
     const afterTurn1 = reduceThreadEvents(events);
     const detailT1 = afterTurn1.details.get("ref-mt")!;
-    expect(detailT1.finalOutput).toBe("Turn 1 full report");
+    expect(detailT1.turns.at(-1)!.finalOutput).toBe("Turn 1 full report");
     expect(detailT1.steps.some((s) => s.text === "Done. Report delivered.")).toBe(
       true,
     );
@@ -762,7 +762,7 @@ describe("bb-events adapter", () => {
     ];
 
     const afterTurn2 = reduceThreadEvents(turn2Events);
-    expect(afterTurn2.details.get("ref-mt")!.finalOutput).toBe(
+    expect(afterTurn2.details.get("ref-mt")!.turns.at(-1)!.finalOutput).toBe(
       "Turn 2 real summary",
     );
   });
@@ -806,7 +806,7 @@ describe("bb-events adapter", () => {
     const live = reduceThreadEvents(launch);
     expect(live.summaries).toHaveLength(1);
     expect(live.summaries[0]).toMatchObject({ status: "running", finishedAt: null });
-    expect(live.details.get("agent-1")!.finalOutput).toBeNull();
+    expect(live.details.get("agent-1")!.turns.at(-1)!.finalOutput).toBeNull();
 
     for (const outcome of ["completed", "failed"] as const) {
       const done = reduceThreadEvents([
@@ -849,6 +849,85 @@ describe("bb-events adapter", () => {
       childItem(80, "item/backgroundTask/completed", "send-1", agentTask("task-2", "completed")),
     ]);
     expect(done.summaries[0]!.status).toBe("completed");
+  });
+
+  it("keeps what each turn was told, how long it took and what it reported", () => {
+    const reducer = new SubagentReducer();
+    // Always under the launch, whichever message the agent works on.
+    const handback = (seq: number, message: string) =>
+      childItem(seq, "item/completed", "del-1", {
+        type: "toolCall",
+        id: `handback-${seq}`,
+        tool: "SubagentHandback",
+        status: "completed",
+        arguments: { message },
+      });
+    const usage = (durationMs: number, totalTokens: number) => ({
+      usage: { durationMs, totalTokens, toolUses: 1 },
+      summary: "This agent's report was delivered to you as a message.",
+    });
+    const turns = () => reducer.detail("agent-1")!.turns;
+    reducer.apply(ev(0, "thread/identity", { providerThreadId: "session-1" }));
+    for (const event of [
+      ...launch,
+      handback(50, "Round 1: two findings"),
+      childItem(60, "item/backgroundTask/completed", "del-1", agentTask("task-1", "completed", usage(57_000, 100))),
+    ]) {
+      reducer.apply(event);
+    }
+
+    // bb does not say what the launch told the agent, its transcript does.
+    expect(reducer.transcriptToRead("agent-1")).toEqual({
+      sessionId: "session-1",
+      agentId: "family-1",
+    });
+    reducer.addPrompt("agent-1", "Review the diff");
+    expect(reducer.transcriptToRead("agent-1")).toBeNull();
+
+    for (const event of [
+      childItem(70, "item/started", null, {
+        type: "toolCall",
+        id: "send-1",
+        tool: "SendMessage",
+        status: "pending",
+        arguments: { to: "family-1", summary: "Round 2", message: "Both are fixed" },
+      }),
+      childItem(71, "item/started", "send-1", agentTask("task-2", "running")),
+    ]) {
+      reducer.apply(event);
+    }
+    expect(turns()).toEqual([
+      {
+        index: 1,
+        prompt: "Review the diff",
+        startedAt: new Date(1_796_000_001_000).toISOString(),
+        durationMs: 57_000,
+        finalOutput: "Round 1: two findings",
+      },
+      {
+        index: 2,
+        prompt: "Both are fixed",
+        startedAt: new Date(1_796_000_071_000).toISOString(),
+        durationMs: null,
+        finalOutput: null,
+      },
+    ]);
+
+    reducer.apply(handback(80, "Round 2: OK"));
+    reducer.apply(
+      childItem(90, "item/backgroundTask/completed", "send-1", agentTask("task-2", "completed", usage(18_000, 30))),
+    );
+    expect(turns().map(({ durationMs, finalOutput }) => [durationMs, finalOutput])).toEqual([
+      [57_000, "Round 1: two findings"],
+      [18_000, "Round 2: OK"],
+    ]);
+    const { summary, steps } = reducer.detail("agent-1")!;
+    expect(steps.map(({ turnIndex }) => turnIndex)).toEqual([1, 2]);
+    expect(summary).toMatchObject({
+      status: "completed",
+      durationMs: 75_000,
+      tokens: { total: 130 },
+    });
   });
 
   it("does not fail an agent because of its background shell command", () => {
@@ -958,7 +1037,7 @@ describe("bb-events adapter", () => {
       command(2, "first", "call-1", "pending"),
       command(3, "never-ends", "call-1", "pending"),
       command(4, "elsewhere", "call-unknown", "completed"),
-      // Another message reached the agent, and only its items tell.
+      // bb gave the call another id, and only its items tell.
       command(5, "first", "call-2", "failed"),
       ev(6, "item/completed", {
         item: { type: "agentMessage", id: "msg", text: "All reviewed." },
@@ -969,11 +1048,11 @@ describe("bb-events adapter", () => {
     }
     expect(reducer.detail("codex-1")).toMatchObject({
       summary: { status: "completed", stepCount: 3, toolCallCount: 2 },
-      finalOutput: "All reviewed.",
+      turns: [{ index: 1, finalOutput: "All reviewed." }],
       steps: [
         { turnIndex: 1, status: "failed", toolCalls: [{ id: "first", status: "failed" }] },
         { turnIndex: 1, status: "completed", toolCalls: [{ id: "never-ends", status: "completed" }] },
-        { turnIndex: 2, text: "All reviewed." },
+        { turnIndex: 1, text: "All reviewed." },
       ],
     });
   });

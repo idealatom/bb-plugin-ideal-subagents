@@ -8,10 +8,10 @@ import {
   type JsonValue,
 } from "@get-bb/plugin-sdk/app";
 import { cn } from "./cn.js";
+import { CopyButton, QUIET_BUTTON } from "./CopyButton.js";
 import {
   SUBAGENTS_TAB_REF,
   TASK_PROMPT_TAB_REF,
-  copyWithToast,
   parseTaskPromptTabParams,
 } from "./format.js";
 import { TimelineRow } from "./ActivityTimeline.js";
@@ -20,6 +20,7 @@ import { useSubagentDetail, useSubagentsList } from "./useSubagents.js";
 export function makePromptFilename(
   title: string,
   section: "prompt" | "output" = "prompt",
+  turn = 1,
 ): string {
   const slug = title
     .trim()
@@ -27,17 +28,29 @@ export function makePromptFilename(
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 64);
-  const suffix = section === "output" ? "output" : "prompt";
-  return `${slug || "task"}-${suffix}.md`;
+  const number = turn > 1 ? `-${turn}` : "";
+  return `${slug || "task"}-${section}${number}.md`;
+}
+
+/**
+ * bb's Markdown joins the lines of a paragraph and draws a formula between the
+ * `$` of two shell variables. A prompt keeps both as written; code already does.
+ */
+export function promptMarkdown(prompt: string): string {
+  return prompt.replace(/(`+|~~~+)[^]*?\1|\\.|\$|\n/g, (part) =>
+    part === "$" ? "\\$" : part === "\n" ? "  \n" : part,
+  );
 }
 
 export function TaskPromptSection({
   subagentId,
   title,
+  turn,
   prompt,
 }: {
   subagentId: string;
   title: string;
+  turn: number;
   prompt: string;
 }) {
   const panel = experimental_useAppPanel();
@@ -47,19 +60,19 @@ export function TaskPromptSection({
   const handleOpenTab = () => {
     panel.openTab({
       tab: TASK_PROMPT_TAB_REF,
-      params: { subagentId, title },
-      title: makePromptFilename(title),
+      params: { subagentId, title, turn },
+      title: makePromptFilename(title, "prompt", turn),
     });
   };
 
   return (
     <TimelineRow
       icon="FileText"
-      title="Task prompt"
+      title={turn === 1 ? "Task prompt" : "Follow-up prompt"}
       open={open}
       onOpenChange={setOpen}
       trailing={
-        <span className="flex shrink-0 items-center gap-2 text-xs text-subtle-foreground">
+        <span className="flex shrink-0 items-center gap-0.5 text-subtle-foreground">
           {open && (
             <>
               <button
@@ -72,19 +85,11 @@ export function TaskPromptSection({
                     ? "Show raw prompt text"
                     : "Show rendered Markdown"
                 }
-                className="hover:text-foreground"
+                className={QUIET_BUTTON}
               >
                 {viewMode === "preview" ? "Raw" : "MD"}
               </button>
-              <button
-                type="button"
-                onClick={() => void copyWithToast(prompt, "task prompt")}
-                title="Copy task prompt"
-                aria-label="Copy task prompt"
-                className="hover:text-foreground"
-              >
-                <BbIcon name="Copy" className="size-3" />
-              </button>
+              <CopyButton text={prompt} what="task prompt" />
             </>
           )}
           <button
@@ -92,7 +97,7 @@ export function TaskPromptSection({
             onClick={handleOpenTab}
             title="Open Task prompt in new tab"
             aria-label="Open Task prompt in new tab"
-            className="inline-flex items-center gap-1 hover:text-foreground"
+            className={QUIET_BUTTON}
           >
             <span>.md</span>
             <BbIcon name="ArrowUpRight" className="size-3" />
@@ -102,7 +107,7 @@ export function TaskPromptSection({
     >
       <div className="ms-1.5 max-h-80 overflow-y-auto border-l border-border-seam pl-3 text-sm text-muted-foreground">
         {viewMode === "preview" ? (
-          <Markdown content={prompt} />
+          <Markdown content={promptMarkdown(prompt)} />
         ) : (
           <pre className="font-mono text-xs whitespace-pre-wrap break-words">
             {prompt}
@@ -143,12 +148,13 @@ export function TaskPromptTab({
     detail?.summary.title ||
     parsed?.title ||
     (section === "output" ? "Final output" : "Task prompt");
+  const turnIndex = parsed?.turn ?? 1;
   const filename = useMemo(
-    () => makePromptFilename(resolvedTitle, section),
-    [resolvedTitle, section],
+    () => makePromptFilename(resolvedTitle, section, turnIndex),
+    [resolvedTitle, section, turnIndex],
   );
-  const content =
-    section === "output" ? (detail?.finalOutput ?? null) : (detail?.prompt ?? null);
+  const turn = detail?.turns.find(({ index }) => index === turnIndex);
+  const content = (section === "output" ? turn?.finalOutput : turn?.prompt) ?? null;
   const label = section === "output" ? "final output" : "task prompt";
 
   const handleOpenSubagent = () => {
@@ -214,15 +220,11 @@ export function TaskPromptTab({
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void copyWithToast(content, label)}
-                title={`Copy ${label}`}
-                aria-label={`Copy ${label}`}
-                className="inline-flex items-center justify-center rounded-md border border-border p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-              >
-                <BbIcon name="Copy" className="size-3.5" />
-              </button>
+              <CopyButton
+                text={content}
+                what={label}
+                className="border border-border p-1.5 text-muted-foreground"
+              />
 
               <button
                 type="button"
@@ -287,7 +289,9 @@ export function TaskPromptTab({
         {content &&
           (viewMode === "preview" ? (
             <div className="text-xs leading-relaxed text-foreground">
-              <Markdown content={content} />
+              <Markdown
+                content={section === "prompt" ? promptMarkdown(content) : content}
+              />
             </div>
           ) : (
             <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">

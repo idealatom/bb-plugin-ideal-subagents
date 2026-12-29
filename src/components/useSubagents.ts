@@ -1,9 +1,15 @@
-import { useEffect, useState } from "react";
-import { experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
+import { useEffect, useMemo, useState } from "react";
+import {
+  experimental_useRpcQuery,
+  type ExperimentalRpcQueryState,
+} from "@get-bb/plugin-sdk/app";
+import type { z } from "zod";
 import { serverRpcContract } from "../../contract.js";
-import type {
-  SubagentDetailResult,
-  SubagentsListResult,
+import {
+  subagentDetailResultSchema,
+  subagentsListResultSchema,
+  type SubagentDetailResult,
+  type SubagentsListResult,
 } from "../types.js";
 
 /** The host watches a thread's files for 90 seconds after a read (host.ts). */
@@ -19,6 +25,28 @@ interface SubagentReadState<T> {
   isLoading: boolean;
   error: string | null;
   refetch: () => void;
+}
+
+/**
+ * bb keeps this cache when the plugin updates, so an open window still holds
+ * what the other version answered. Such data counts as not loaded yet: bb reads
+ * it again when the updated plugin mounts.
+ */
+function useReadState<T>(
+  query: ExperimentalRpcQueryState<T>,
+  schema: z.ZodType<T>,
+): SubagentReadState<T> {
+  const data = useMemo(
+    () => schema.safeParse(query.data).data ?? null,
+    [query.data, schema],
+  );
+  const outdated = query.data !== undefined && data === null;
+  return {
+    data,
+    isLoading: query.isLoading || (outdated && query.error === null),
+    error: query.error?.message ?? null,
+    refetch: () => void query.refetch(),
+  };
 }
 
 export function useSubagentsList(
@@ -37,12 +65,7 @@ export function useSubagentsList(
     const timer = setInterval(() => void refetch(), LIST_READ_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [enabled, refetch]);
-  return {
-    data: query.data ?? null,
-    isLoading: query.isLoading,
-    error: query.error?.message ?? null,
-    refetch: () => void refetch(),
-  };
+  return useReadState(query, subagentsListResultSchema);
 }
 
 export function useSubagentDetail(
@@ -56,12 +79,7 @@ export function useSubagentDetail(
     input: { threadId, subagentId: subagentId ?? "" },
     enabled: enabled && threadId !== "" && subagentId !== null,
   });
-  return {
-    data: query.data ?? null,
-    isLoading: query.isLoading,
-    error: query.error?.message ?? null,
-    refetch: () => void query.refetch(),
-  };
+  return useReadState(query, subagentDetailResultSchema);
 }
 
 /** The time, kept current every `intervalMs`, or left as it is without one. */

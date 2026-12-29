@@ -8,6 +8,7 @@ import {
   truncateText,
   type SubagentDetail,
   type SubagentStep,
+  type SubagentSummary,
   type SubagentToolCall,
 } from "../types.js";
 import {
@@ -16,6 +17,7 @@ import {
   elapsedMs,
   emptyList,
   isConfinedPath,
+  onlyTurn,
   parseRecords,
   statusOfUnfinished,
   type HostListResult,
@@ -154,31 +156,32 @@ function readSubagent(
       : statusOfUnfinished(filePath);
   const finishedAt = status === "completed" ? lastAt : null;
 
+  const summary: SubagentSummary = {
+    id,
+    parentId: null,
+    source: "kimi-code",
+    kind: "subagent",
+    title: truncateChars(prompt?.split(/\r?\n/u)[0] ?? id, 80),
+    subagentType: null,
+    model,
+    status,
+    startedAt,
+    finishedAt,
+    durationMs: elapsedMs(startedAt, finishedAt),
+    stepCount: steps.length,
+    toolCallCount: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
+    childCount: 0,
+    runningChildCount: 0,
+    latestActivity:
+      status === "completed"
+        ? "Completed"
+        : truncateChars(latestActivity, LIMITS.maxActivityChars),
+    tokens: null,
+  };
+
   return {
-    summary: {
-      id,
-      parentId: null,
-      source: "kimi-code",
-      kind: "subagent",
-      title: truncateChars(prompt?.split(/\r?\n/u)[0] ?? id, 80),
-      subagentType: null,
-      model,
-      status,
-      startedAt,
-      finishedAt,
-      durationMs: elapsedMs(startedAt, finishedAt),
-      stepCount: steps.length,
-      toolCallCount: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
-      childCount: 0,
-      runningChildCount: 0,
-      latestActivity:
-        status === "completed"
-          ? "Completed"
-          : truncateChars(latestActivity, LIMITS.maxActivityChars),
-      tokens: null,
-    },
-    prompt,
-    finalOutput,
+    summary,
+    turns: onlyTurn(summary, prompt, finalOutput),
     steps: steps.slice(-LIMITS.maxSteps),
     children: [],
   };

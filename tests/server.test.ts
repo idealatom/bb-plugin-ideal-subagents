@@ -4,6 +4,7 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.js";
+import type { SubagentDetailResult } from "../src/types.js";
 
 describe("server.ts orchestrator", () => {
   it("merges bb-events and host adapter results and deduplicates by id", async () => {
@@ -411,6 +412,85 @@ describe("server.ts orchestrator", () => {
           parentThreadActive: true,
         },
       });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("reads a Claude Code agent's prompt from its transcript once the host answers, and then no more", async () => {
+    const thread = makeThreadResponse({
+      id: "thr_claude",
+      providerId: "claude-code",
+      environmentId: "env_1",
+    });
+    const row = (seq: number, type: string, data: object) => ({
+      id: `ev_${seq}`,
+      scope: { kind: "thread" as const },
+      threadId: "thr_claude",
+      seq,
+      type,
+      createdAt: 1796000000000 + seq,
+      data,
+    });
+    const asked: unknown[] = [];
+    let online = false;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ideal-subagents",
+      sdk: {
+        threads: {
+          get: async () => thread,
+          events: {
+            list: async () => [
+              row(1, "thread/identity", { providerThreadId: "session-1" }),
+              row(2, "item/started", {
+                item: {
+                  type: "delegation",
+                  id: "del-1",
+                  childRef: "toolu_1",
+                  label: "Review",
+                  status: "pending",
+                },
+              }),
+              row(3, "item/started", {
+                item: {
+                  type: "backgroundTask",
+                  id: "task-1",
+                  familyId: "a42933e87012e6f1f",
+                  taskType: "local_agent",
+                  description: "Review",
+                  taskStatus: "running",
+                  parentToolCallId: "del-1",
+                },
+              }),
+            ],
+          },
+        },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_1" }) },
+      } as never,
+      experimental_callHostRpc: async (call) => {
+        asked.push([call.method, call.input]);
+        if (!online) throw new Error("Host offline");
+        return { prompt: "Review the diff" };
+      },
+    });
+    await plugin(bb);
+    const read = async () => {
+      const { detail, hostWarning } = (await harness.behavior.callRpc(
+        "getSubagentDetail",
+        { threadId: "thr_claude", subagentId: "del-1" },
+      )) as SubagentDetailResult;
+      return [detail!.turns.map(({ prompt }) => prompt), hostWarning];
+    };
+    try {
+      expect(await read()).toEqual([[null], expect.stringContaining("Host offline")]);
+      online = true;
+      expect(await read()).toEqual([["Review the diff"], null]);
+      expect(await read()).toEqual([["Review the diff"], null]);
+      const question = [
+        "readClaudePrompt",
+        { sessionId: "session-1", agentId: "a42933e87012e6f1f" },
+      ];
+      expect(asked).toEqual([question, question]);
     } finally {
       await harness.lifecycle.dispose();
     }

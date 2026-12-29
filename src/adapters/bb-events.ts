@@ -28,6 +28,24 @@ interface Usage {
   tokens: number | null;
 }
 
+/** One run of an agent. */
+interface Turn {
+  prompt: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  /** Latest report of each of the turn's tasks; they add up. */
+  usage: Map<string, Usage>;
+  finalOutput: string | null;
+  /** The agent handed its result back itself, which nothing overrides. */
+  handedBack: boolean;
+}
+
+/** Where Claude Code keeps what an agent was told and did. */
+export interface ClaudeTranscript {
+  sessionId: string;
+  agentId: string;
+}
+
 interface Agent {
   id: string;
   parentId: string | null;
@@ -37,18 +55,12 @@ interface Agent {
   subagentType: string | null;
   model: string | null;
   status: SubagentStatus;
-  startedAt: string;
-  finishedAt: string | null;
-  /** Latest report of each of the agent's tasks; they add up. */
-  usage: Map<string, Usage>;
-  prompt: string | null;
-  finalOutput: string | null;
-  /** Calls whose result the agent handed back itself, which nothing overrides. */
-  handedBack: Set<string>;
+  /** Never empty: a call or a task makes the agent known. */
+  turns: Turn[];
+  transcript: ClaudeTranscript | null;
   handbackDrafts: Map<string, string>;
   /** Background runs still going; they outlive the call that launched them. */
   liveTaskIds: Set<string>;
-  turnCount: number;
   /** The latest steps, as many as a detail shows. */
   steps: Map<string, SubagentStep>;
   stepCount: number;
@@ -58,15 +70,18 @@ interface Agent {
 
 /** A call that launched or resumed an agent, as that agent's turn. */
 interface Call {
-  id: string;
   agent: Agent;
-  turnIndex: number;
+  turn: Turn;
+}
+
+function latestTurn({ turns }: Agent): Turn {
+  return turns.at(-1)!;
 }
 
 function run(agent: Agent): void {
   if (agent.status !== "running") agent.latestActivity = "Running…";
   agent.status = "running";
-  agent.finishedAt = null;
+  latestTurn(agent).finishedAt = null;
 }
 
 function settle(
@@ -75,7 +90,7 @@ function settle(
   at: string | null,
 ): void {
   agent.status = status;
-  agent.finishedAt = at ?? agent.finishedAt;
+  latestTurn(agent).finishedAt = at;
   agent.latestActivity = status === "failed" ? "Failed" : "Completed";
   for (const step of agent.steps.values()) {
     for (const part of [step, ...step.toolCalls]) {
@@ -100,34 +115,47 @@ function followTask(
   }
 }
 
-function setOutput(agent: Agent, output: string | undefined): void {
+function setPrompt(turn: Turn, prompt: string | undefined): void {
+  if (!prompt?.trim()) return;
+  turn.prompt = truncateText(prompt, LIMITS.maxPromptOrOutputBytes);
+}
+
+function setOutput(turn: Turn, output: string | undefined): void {
   if (!output?.trim()) return;
-  agent.finalOutput = truncateText(output, LIMITS.maxPromptOrOutputBytes);
+  turn.finalOutput = truncateText(output, LIMITS.maxPromptOrOutputBytes);
 }
 
 function recordUsage(
-  agent: Agent,
+  { usage }: Turn,
   taskId: string,
   durationMs: number | undefined,
   tokens: number | undefined,
 ): void {
-  const known = agent.usage.get(taskId);
-  agent.usage.set(taskId, {
+  const known = usage.get(taskId);
+  usage.set(taskId, {
     durationMs: asCount(durationMs) ?? known?.durationMs ?? null,
     tokens: asCount(tokens) ?? known?.tokens ?? null,
   });
 }
 
-function totalUsage(agent: Agent, field: keyof Usage): number | null {
-  let total: number | null = null;
-  for (const { [field]: value } of agent.usage.values()) {
-    if (value !== null) total = (total ?? 0) + value;
-  }
-  return total;
+/** The sum of what is known; null when nothing is. */
+function sumKnown(values: readonly (number | null)[]): number | null {
+  const known = values.filter((value) => value !== null);
+  return known.length > 0 ? known.reduce((sum, value) => sum + value) : null;
+}
+
+function totalUsage({ usage }: Turn, field: keyof Usage): number | null {
+  return sumKnown([...usage.values()].map((report) => report[field]));
+}
+
+function durationOf(turn: Turn): number | null {
+  return (
+    totalUsage(turn, "durationMs") ?? elapsedMs(turn.startedAt, turn.finishedAt)
+  );
 }
 
 function openStep(
-  { agent, turnIndex }: Call,
+  { agent, turn }: Call,
   key: string,
   at: string,
   status: SubagentToolCallStatus,
@@ -137,7 +165,7 @@ function openStep(
     agent.stepCount += 1;
     step = {
       index: agent.stepCount,
-      turnIndex,
+      turnIndex: agent.turns.indexOf(turn) + 1,
       timestamp: at,
       status,
       model: agent.model,
@@ -166,6 +194,9 @@ export class SubagentReducer {
   /** An agent keeps its familyId when a later message resumes it. */
   private readonly agentByFamily = new Map<string, Agent>();
   private readonly reasoningStartedAt = new Map<string, string>();
+  /** What each SendMessage call says; one to an agent at rest resumes it. */
+  private readonly messages = new Map<string, string>();
+  private sessionId: string | null = null;
 
   apply({ type, data, createdAt }: ThreadEvent): void {
     const at = new Date(createdAt).toISOString();
@@ -192,6 +223,9 @@ export class SubagentReducer {
       case "item/backgroundTask/completed":
         this.applyItem(data.item, at, type === "item/completed");
         return;
+      case "thread/identity":
+        this.sessionId = data.providerThreadId;
+        return;
       case "turn/completed":
         if (data.status === "interrupted") this.interrupt(at);
     }
@@ -212,21 +246,32 @@ export class SubagentReducer {
   }
 
   /**
-   * The call that an item belongs to: the one it began under. bb forgets a
-   * call's id after 1024 newer items in the thread and gives it a new one that
-   * no item has (get-bb/bb#10462). An item that began under the old id and goes
-   * on under the new one shows that both are the same agent's.
+   * The agent an item belongs to, and the turn it began in. What an agent does
+   * once a message resumed it still comes under the call that launched it, so
+   * what begins now is of its latest turn.
+   *
+   * bb forgets a call's id after 1024 newer items in the thread and gives it a
+   * new one that no item has (get-bb/bb#10462). An item that began under the old
+   * id and goes on under the new one shows that both are the same call.
    */
-  private callOf(itemId: string, parentId: string | undefined): Call | undefined {
+  private callOf(itemId: string, parentId = ""): Call | undefined {
     const began = this.callByItem.get(itemId);
-    if (began && parentId) this.recordCall(began.agent, parentId);
-    return began ?? this.calls.get(parentId ?? "");
+    const parent = this.calls.get(parentId);
+    if (began && parentId && !parent) this.calls.set(parentId, began);
+    return (
+      began ??
+      (parent && { agent: parent.agent, turn: latestTurn(parent.agent) })
+    );
   }
 
   private applyItem(item: EventItem, at: string, completed: boolean): void {
     const call = this.callOf(item.id, item.parentToolCallId);
     if (completed) this.callByItem.delete(item.id);
     else if (call) this.callByItem.set(item.id, call);
+    if (item.type === "toolCall" && item.tool === "SendMessage") {
+      const message = asString(item.arguments?.message);
+      if (message) this.messages.set(item.id, message);
+    }
     if (item.type === "delegation") {
       this.applyDelegation(item, call?.agent ?? null, at);
     } else if (item.type === "backgroundTask") {
@@ -249,7 +294,6 @@ export class SubagentReducer {
     parent: Agent | null,
     kind: SubagentKind,
     title: string,
-    startedAt: string,
   ): Agent {
     let agent = this.agents.get(id);
     if (!agent) {
@@ -262,15 +306,10 @@ export class SubagentReducer {
         subagentType: null,
         model: null,
         status: "running",
-        startedAt,
-        finishedAt: null,
-        usage: new Map(),
-        prompt: null,
-        finalOutput: null,
-        handedBack: new Set(),
+        turns: [],
+        transcript: null,
         handbackDrafts: new Map(),
         liveTaskIds: new Set(),
-        turnCount: 0,
         steps: new Map(),
         stepCount: 0,
         toolCallCount: 0,
@@ -281,11 +320,21 @@ export class SubagentReducer {
     return agent;
   }
 
-  private recordCall(agent: Agent, callId: string): Call {
+  /** The call, which begins another turn of the agent when it is new. */
+  private recordCall(agent: Agent, callId: string, startedAt: string): Call {
     let call = this.calls.get(callId);
     if (!call) {
-      agent.turnCount += 1;
-      call = { id: callId, agent, turnIndex: agent.turnCount };
+      const turn: Turn = {
+        prompt: null,
+        startedAt,
+        finishedAt: null,
+        usage: new Map(),
+        finalOutput: null,
+        handedBack: false,
+      };
+      setPrompt(turn, this.messages.get(callId));
+      agent.turns.push(turn);
+      call = { agent, turn };
       this.calls.set(callId, call);
     }
     return call;
@@ -296,10 +345,13 @@ export class SubagentReducer {
     agent.latestActivity = "Thinking…";
   }
 
-  private setMessage(call: Call, step: SubagentStep, text: string): void {
-    const { agent } = call;
+  private setMessage(
+    { agent, turn }: Call,
+    step: SubagentStep,
+    text: string,
+  ): void {
     step.text = truncateText(text, LIMITS.maxPromptOrOutputBytes);
-    if (!agent.handedBack.has(call.id)) agent.finalOutput = step.text;
+    if (!turn.handedBack) turn.finalOutput = step.text;
     agent.latestActivity = "Responding…";
   }
 
@@ -311,8 +363,8 @@ export class SubagentReducer {
     if (parent && parent.depth >= LIMITS.maxNestingDepth) return;
 
     const { id, childRef, label } = item;
-    const agent = this.ensureAgent(childRef, parent, "subagent", label, at);
-    this.recordCall(agent, id);
+    const agent = this.ensureAgent(childRef, parent, "subagent", label);
+    const { turn } = this.recordCall(agent, id, at);
     agent.title = label;
     agent.subagentType = item.presentation?.detail ?? agent.subagentType;
 
@@ -322,7 +374,7 @@ export class SubagentReducer {
     const status = STATUS[item.status];
     if (status === "running") run(agent);
     else settle(agent, status, at);
-    if (!agent.handedBack.has(id)) setOutput(agent, item.summary);
+    if (!turn.handedBack) setOutput(turn, item.summary);
   }
 
   private applyTask(
@@ -337,11 +389,15 @@ export class SubagentReducer {
     let call = parentCall;
     const resumed = this.agentByFamily.get(item.familyId ?? "");
     if (!call && resumed && item.parentToolCallId) {
-      resumed.startedAt = at;
-      call = this.recordCall(resumed, item.parentToolCallId);
+      call = this.recordCall(resumed, item.parentToolCallId, at);
     }
     if (call) {
-      if (item.familyId) this.agentByFamily.set(item.familyId, call.agent);
+      if (item.familyId) {
+        this.agentByFamily.set(item.familyId, call.agent);
+        call.agent.transcript ??= this.sessionId
+          ? { sessionId: this.sessionId, agentId: item.familyId }
+          : null;
+      }
       this.applyOwnTask(call, item, at);
     } else {
       this.applyStandaloneTask(item, isWorkflow, at);
@@ -350,14 +406,12 @@ export class SubagentReducer {
 
   /** The task that runs an agent some call launched. */
   private applyOwnTask(
-    { id, agent }: Call,
+    { agent, turn }: Call,
     item: ItemOf<"backgroundTask">,
     at: string,
   ): void {
-    recordUsage(agent, item.id, item.usage?.durationMs, item.usage?.totalTokens);
-    if (!agent.finalOutput && !agent.handedBack.has(id)) {
-      setOutput(agent, item.summary);
-    }
+    recordUsage(turn, item.id, item.usage?.durationMs, item.usage?.totalTokens);
+    if (!turn.finalOutput && !turn.handedBack) setOutput(turn, item.summary);
     followTask(agent, item, at);
   }
 
@@ -372,13 +426,12 @@ export class SubagentReducer {
       null,
       isWorkflow ? "workflow" : "subagent",
       item.description,
-      at,
     );
-    this.recordCall(agent, item.id);
+    const { turn } = this.recordCall(agent, item.id, at);
     agent.subagentType = item.taskType;
-    recordUsage(agent, item.id, item.usage?.durationMs, item.usage?.totalTokens);
+    recordUsage(turn, item.id, item.usage?.durationMs, item.usage?.totalTokens);
     followTask(agent, item, at);
-    if (!agent.handedBack.has(item.id)) setOutput(agent, item.summary);
+    if (!turn.handedBack) setOutput(turn, item.summary);
 
     for (const worker of item.workflow?.agents ?? []) {
       this.applyWorker(agent, worker, at);
@@ -391,17 +444,16 @@ export class SubagentReducer {
       workflow,
       "subagent",
       worker.label,
-      toIso(worker.startedAt) ?? at,
     );
+    const startedAt = toIso(worker.startedAt) ?? at;
+    const { turn } = this.recordCall(agent, agent.id, startedAt);
     agent.title = worker.label;
     agent.subagentType = worker.agentType ?? agent.subagentType;
     agent.model = worker.model;
     agent.toolCallCount = asCount(worker.toolCalls) ?? agent.toolCallCount;
-    agent.prompt ??= worker.promptPreview
-      ? truncateText(worker.promptPreview, LIMITS.maxPromptOrOutputBytes)
-      : null;
-    setOutput(agent, worker.resultPreview ?? worker.error);
-    recordUsage(agent, agent.id, worker.durationMs, worker.tokens);
+    setPrompt(turn, worker.promptPreview);
+    setOutput(turn, worker.resultPreview ?? worker.error);
+    recordUsage(turn, agent.id, worker.durationMs, worker.tokens);
 
     const status = STATUS[worker.state];
     if (status === "running") run(agent);
@@ -494,7 +546,7 @@ export class SubagentReducer {
    * the final output once that call succeeds. Returns the message's first line.
    */
   private applyHandback(
-    { id, agent }: Call,
+    { agent, turn }: Call,
     item: ItemOf<"toolCall">,
   ): string | null {
     const message = asString(item.arguments?.message);
@@ -505,8 +557,8 @@ export class SubagentReducer {
       const result = message ?? agent.handbackDrafts.get(item.id);
       agent.handbackDrafts.delete(item.id);
       if (status === "completed" && result) {
-        setOutput(agent, result);
-        agent.handedBack.add(id);
+        setOutput(turn, result);
+        turn.handedBack = true;
       }
     }
     const firstLine = message?.trim().split(/\r?\n/u)[0]!.trim();
@@ -525,14 +577,31 @@ export class SubagentReducer {
     return this.calls.get(id)?.agent.id ?? id;
   }
 
+  /** The transcript to read the agent's first prompt from, until it is known. */
+  transcriptToRead(id: string): ClaudeTranscript | null {
+    const agent = this.agents.get(id);
+    return agent && !agent.turns[0]!.prompt ? agent.transcript : null;
+  }
+
+  /** bb's events leave out what a call told the agent it launched. */
+  addPrompt(id: string, prompt: string): void {
+    const agent = this.agents.get(id);
+    if (agent) setPrompt(agent.turns[0]!, prompt);
+  }
+
   /** A copy, which later events leave as it is. */
   detail(id: string): SubagentDetail | null {
     const agent = this.agents.get(id);
     if (!agent) return null;
     return {
       summary: this.summarize(agent),
-      prompt: agent.prompt,
-      finalOutput: agent.finalOutput,
+      turns: agent.turns.map((turn, position) => ({
+        index: position + 1,
+        prompt: turn.prompt,
+        startedAt: turn.startedAt,
+        durationMs: durationOf(turn),
+        finalOutput: turn.finalOutput,
+      })),
       steps: structuredClone([...agent.steps.values()]),
       children: sortChildSubagents(this.summariesUnder(id)).slice(
         0,
@@ -551,7 +620,10 @@ export class SubagentReducer {
 
   private summarize(agent: Agent): SubagentSummary {
     const children = this.childrenOf(agent.id);
-    const tokens = totalUsage(agent, "tokens");
+    const tokens = sumKnown(
+      agent.turns.map((turn) => totalUsage(turn, "tokens")),
+    );
+    const { startedAt, finishedAt } = latestTurn(agent);
     return {
       id: agent.id,
       parentId: agent.parentId,
@@ -561,11 +633,9 @@ export class SubagentReducer {
       subagentType: agent.subagentType,
       model: agent.model,
       status: agent.status,
-      startedAt: agent.startedAt,
-      finishedAt: agent.finishedAt,
-      durationMs:
-        totalUsage(agent, "durationMs") ??
-        elapsedMs(agent.startedAt, agent.finishedAt),
+      startedAt,
+      finishedAt,
+      durationMs: sumKnown(agent.turns.map(durationOf)),
       stepCount: agent.stepCount,
       toolCallCount: agent.toolCallCount,
       childCount: children.length,

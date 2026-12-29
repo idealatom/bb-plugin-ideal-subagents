@@ -14,6 +14,7 @@ import {
   getAgySubagentDetail,
   listAgySubagents,
 } from "./src/adapters/host-agy.js";
+import { readClaudePrompt } from "./src/adapters/host-claude.js";
 import {
   getKimiSubagentDetail,
   listKimiSubagents,
@@ -202,6 +203,10 @@ export default experimental_defineHostEntry({
       ADAPTERS[providerKind].detail(providerThreadId, subagentId, {
         parentThreadActive,
       }),
+
+    readClaudePrompt: async (transcript) => ({
+      prompt: await readClaudePrompt(transcript),
+    }),
   },
   dispose: async () => {
     await Promise.all([...watches.keys()].map(stopWatch));

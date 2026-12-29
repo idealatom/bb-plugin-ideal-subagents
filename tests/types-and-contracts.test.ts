@@ -78,8 +78,15 @@ describe("src/types.ts helpers & bounds", () => {
 
     const detail = {
       summary,
-      prompt: "Audit the code",
-      finalOutput: "All good",
+      turns: [
+        {
+          index: 1,
+          prompt: "Audit the code",
+          startedAt: summary.startedAt,
+          durationMs: summary.durationMs,
+          finalOutput: "All good",
+        },
+      ],
       steps: [
         {
           index: 1,
@@ -113,6 +120,7 @@ describe("src/types.ts helpers & bounds", () => {
     expect(Object.keys(hostContract).sort()).toEqual([
       "getHostSubagentDetail",
       "listHostSubagents",
+      "readClaudePrompt",
     ]);
     expect(Object.keys(hostSignals)).toEqual(["changed"]);
     expect(Object.keys(serverRpcContract).sort()).toEqual([

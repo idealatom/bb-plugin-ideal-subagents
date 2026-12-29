@@ -79,9 +79,9 @@ describe("host-kimi adapter", () => {
       { homes: [home] },
     );
     expect(detail).not.toBeNull();
-    expect(detail!.prompt).toBe("Inspect renderer performance");
+    expect(detail!.turns[0]!.prompt).toBe("Inspect renderer performance");
     expect(detail!.steps[0]!.thinking).toBe("Checking frame loop allocations first.");
-    expect(detail!.finalOutput).toBe("No leaks found in loop.gd.");
+    expect(detail!.turns.at(-1)!.finalOutput).toBe("No leaks found in loop.gd.");
   });
 
   it("blocks symlink escape inside Kimi subagents directory (Critical #1)", async () => {

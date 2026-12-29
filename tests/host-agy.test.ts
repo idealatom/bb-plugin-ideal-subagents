@@ -164,8 +164,8 @@ describe("host-agy adapter", () => {
 
     const detail = await getAgySubagentDetail(parentId, subId, { brainRoot: root });
     expect(detail).not.toBeNull();
-    expect(detail!.prompt).toBe("Review app.py carefully.");
-    expect(detail!.finalOutput).toContain("Review complete: 0 critical issues.");
+    expect(detail!.turns[0]!.prompt).toBe("Review app.py carefully.");
+    expect(detail!.turns.at(-1)!.finalOutput).toContain("Review complete: 0 critical issues.");
     expect(detail!.steps).toHaveLength(2);
     expect(detail!.steps[0]!.thinking).toBe("I should read app.py first.");
     expect(detail!.steps[0]!.toolCalls[0]!.name).toBe("read_file");
@@ -529,7 +529,7 @@ describe("host-agy adapter", () => {
       `workflow:${parentId}/task-185`,
       { brainRoot: root },
     );
-    expect(wfDetail?.finalOutput).toBe("Line 1\n\nLine 2");
+    expect(wfDetail?.turns.at(-1)!.finalOutput).toBe("Line 1\n\nLine 2");
 
     const deepDetail = await getAgySubagentDetail(parentId, nestedId, {
       brainRoot: root,
@@ -643,7 +643,7 @@ describe("host-agy adapter", () => {
       brainRoot: root,
     });
     expect(detailFromFull).not.toBeNull();
-    expect(detailFromFull!.finalOutput).toBe(fullReport);
+    expect(detailFromFull!.turns.at(-1)!.finalOutput).toBe(fullReport);
     const sendCall = detailFromFull!.steps[0]!.toolCalls[0]!;
     expect(sendCall.name).toBe("send_message");
     expect(sendCall.summary).toBe("# Adversarial Code Review — Layer 4");
@@ -671,6 +671,6 @@ describe("host-agy adapter", () => {
     const detailFromParentMsg = await getAgySubagentDetail(parentId, subId, {
       brainRoot: root,
     });
-    expect(detailFromParentMsg!.finalOutput).toContain("## Minor Findings (10)");
+    expect(detailFromParentMsg!.turns.at(-1)!.finalOutput).toContain("## Minor Findings (10)");
   });
 });

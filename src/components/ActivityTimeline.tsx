@@ -8,9 +8,10 @@ import {
   LIMITS,
   type SubagentDetail,
   type SubagentToolCall,
+  type SubagentTurn,
 } from "../types.js";
 import { Duration } from "./Duration.js";
-import { formatDuration } from "./format.js";
+import { formatDuration, isTurnRunning } from "./format.js";
 
 /*
  * Mirrors bb's thread timeline (apps/app/src/components/thread/timeline), which
@@ -188,29 +189,27 @@ function ToolRow({ toolCall }: { toolCall: SubagentToolCall }) {
   );
 }
 
-/** Steps as a finished or live turn: "Worked for 26m 36s", folded once done. */
+/** A turn's steps under "Worked for 26m 36s", folded once it is done. */
 export function ActivityTimeline({
   detail,
+  turn,
   autoExpandThinking,
   hiddenText,
 }: {
   detail: SubagentDetail;
+  turn: SubagentTurn;
   /** The setting: "latest", "all", or closed for anything else. */
   autoExpandThinking: unknown;
   /** Message shown elsewhere as the final output. */
   hiddenText: string | null;
 }) {
-  const { summary, steps } = detail;
-  const running = summary.status === "running";
+  const { summary } = detail;
+  const steps = detail.steps.filter((step) => step.turnIndex === turn.index);
+  const running = isTurnRunning(detail, turn);
   const [override, setOverride] = useState<boolean | null>(null);
   const [allThoughts, setAllThoughts] = useState<boolean | null>(null);
   const [thoughts, setThoughts] = useState<Record<number, boolean>>({});
   const open = override ?? running;
-  const duration = formatDuration(
-    summary.durationMs,
-    summary.startedAt,
-    summary.status,
-  );
   const lastThought = steps.filter((step) => step.thinking !== null).at(-1)?.index;
   const thoughtOpen = (index: number): boolean =>
     thoughts[index] ??
@@ -218,6 +217,7 @@ export function ActivityTimeline({
     (autoExpandThinking === "all" ||
       (autoExpandThinking === "latest" && index === lastThought));
 
+  if (steps.length === 0) return null;
   return (
     <TimelineRow
       open={open}
@@ -225,10 +225,16 @@ export function ActivityTimeline({
       title={
         <span className={cn(!running && "text-subtle-foreground")}>
           <Shine active={running}>
-            {running ? "Working" : duration ? "Worked for" : "Worked"}
+            {running
+              ? "Working"
+              : turn.durationMs === null
+                ? "Worked"
+                : "Worked for"}
           </Shine>{" "}
           <span className="tabular-nums">
-            <Duration of={summary} />
+            <Duration
+              of={{ ...turn, status: running ? "running" : "completed" }}
+            />
           </span>
         </span>
       }
@@ -248,23 +254,13 @@ export function ActivityTimeline({
       }
     >
       <div className={cn(NESTED_LINE, "flex flex-col gap-0.5")}>
-        {summary.stepCount > LIMITS.maxSteps && (
+        {summary.stepCount > LIMITS.maxSteps && steps[0] === detail.steps[0] && (
           <p className="py-1 text-xs text-subtle-foreground">
-            The last {steps.length} of {summary.stepCount} steps
+            The last {detail.steps.length} of {summary.stepCount} steps
           </p>
         )}
-        {steps.map((step, position) => (
-          <div
-            key={`${step.turnIndex}-${step.index}`}
-            className="flex flex-col gap-0.5"
-          >
-            {position > 0 &&
-              step.turnIndex !== steps[position - 1]!.turnIndex && (
-                <div className="flex items-center gap-2 py-1 text-xs text-subtle-foreground">
-                  <span>Turn {step.turnIndex}</span>
-                  <span className="h-px flex-1 bg-border-seam" />
-                </div>
-              )}
+        {steps.map((step) => (
+          <div key={step.index} className="flex flex-col gap-0.5">
             {step.thinking && (
               <TimelineRow
                 icon="AiBrain01"

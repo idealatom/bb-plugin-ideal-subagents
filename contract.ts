@@ -57,6 +57,13 @@ export const hostContract = defineRpcContract({
     output: hostDetailOutputSchema,
     experimental_retryable: true,
   },
+  readClaudePrompt: {
+    input: z
+      .object({ sessionId: z.string().min(1), agentId: z.string().min(1) })
+      .strict(),
+    output: z.object({ prompt: z.string().nullable() }).strict(),
+    experimental_retryable: true,
+  },
 });
 
 export const hostSignals = {

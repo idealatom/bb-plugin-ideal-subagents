@@ -21,6 +21,7 @@ import {
   asString,
   elapsedMs,
   emptyList,
+  onlyTurn,
   parseRecord,
   toIso,
   type HostDetailResult,
@@ -391,8 +392,7 @@ function readDetail(
   }
   return {
     summary,
-    prompt: null,
-    finalOutput,
+    turns: onlyTurn(summary, null, finalOutput),
     steps: steps.slice(-LIMITS.maxSteps),
     children: sortChildSubagents(
       children.map((child) =>

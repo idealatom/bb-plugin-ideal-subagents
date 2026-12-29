@@ -25,6 +25,7 @@ import {
   elapsedMs,
   emptyList,
   isConfinedPath,
+  onlyTurn,
   parseRecord,
   statOf,
   statusOfUnfinished,
@@ -286,8 +287,7 @@ function parseZcodeAgentDir(
   return {
     detail: {
       summary,
-      prompt,
-      finalOutput: null,
+      turns: onlyTurn(summary, prompt, null),
       steps: [],
       children: [],
     },
@@ -440,7 +440,8 @@ export async function getZcodeSubagentDetail(
 
   const target = parsedMap.get(key)!;
   const output = readAgentOutput(target.agentDir, target.meta);
-  target.detail.finalOutput =
+  const [turn] = target.detail.turns;
+  turn!.finalOutput =
     output && truncateText(output, LIMITS.maxPromptOrOutputBytes);
   return target.detail;
 }

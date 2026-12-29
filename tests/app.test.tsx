@@ -15,7 +15,10 @@ import type {
 } from "../src/types.js";
 import { Duration } from "../src/components/Duration.js";
 import { formatDuration } from "../src/components/format.js";
-import { makePromptFilename } from "../src/components/TaskPromptViewer.js";
+import {
+  makePromptFilename,
+  promptMarkdown,
+} from "../src/components/TaskPromptViewer.js";
 
 afterEach(() => {
   cleanup();
@@ -76,8 +79,15 @@ function sampleWorkflowDetail(): SubagentDetailResult {
     hostWarning: null,
     detail: {
       summary: wf,
-      prompt: "Workflow script: /tmp/analyze.py",
-      finalOutput: null,
+      turns: [
+        {
+          index: 1,
+          prompt: "Workflow script: /tmp/analyze.py",
+          startedAt: wf.startedAt,
+          durationMs: wf.durationMs,
+          finalOutput: null,
+        },
+      ],
       steps: [
         {
           index: 1,
@@ -122,8 +132,15 @@ function sampleWorkerDetail(): SubagentDetailResult {
     hostWarning: null,
     detail: {
       summary: worker,
-      prompt: "Analyze 120 project modules",
-      finalOutput: "All 120 modules analyzed cleanly.",
+      turns: [
+        {
+          index: 1,
+          prompt: "Analyze 120 project modules",
+          startedAt: worker.startedAt,
+          durationMs: worker.durationMs,
+          finalOutput: "All 120 modules analyzed cleanly.",
+        },
+      ],
       children: [],
       steps: [
         {
@@ -713,6 +730,174 @@ describe("app.tsx frontend slots", () => {
     slot.lifecycle.unmount();
   });
 
+  it("shows each turn of a resumed agent with its own prompt, time and report", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tab = app.tabs.find((t) => t.id === "subagents")!;
+    const show = (status: "running" | "completed") => {
+      const { detail, ...rest } = sampleWorkerDetail();
+      const [first] = detail!.turns;
+      const [step] = detail!.steps;
+      return renderSlot(
+        { component: tab.component as React.ComponentType<{ threadId: string; environment: null }> },
+        { threadId: "thr_1", environment: null },
+        {
+          experimental_panel: { openTab },
+          rpc: {
+            listSubagents: () => sampleListResult(),
+            getSubagentDetail: () => ({
+              ...rest,
+              detail: {
+                ...detail!,
+                summary: { ...detail!.summary, status, durationMs: 93_000 },
+                turns: [
+                  first!,
+                  {
+                    index: 2,
+                    prompt: "Look at the fix",
+                    startedAt: new Date().toISOString(),
+                    durationMs: status === "running" ? null : 65_000,
+                    finalOutput: "The fix is fine.",
+                  },
+                ],
+                steps: [step!, { ...step!, index: 2, turnIndex: 2, text: "The fix is fine." }],
+              },
+            }),
+          },
+        },
+      );
+    };
+    const openTab = vi.fn(() => true);
+
+    const done = show("completed");
+    await done.findByText("Turn 1");
+    const text = done.container.textContent!;
+    const order = [
+      "Turn 1",
+      "Task prompt",
+      "Worked for 28s",
+      "All 120 modules analyzed cleanly.",
+      "Turn 2",
+      "Follow-up prompt",
+      "Worked for 1m 5s",
+      "The fix is fine.",
+    ].map((part) => text.indexOf(part));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    const counts = Array.from(done.container.querySelectorAll("dl > div"));
+    expect(counts.map((count) => count.querySelector("dt")?.textContent)).toContain("turns");
+    expect(counts[0]?.querySelector("dd")?.textContent).toBe("2");
+
+    const firstTurn = done.getByRole("button", { name: "Turn 1" });
+    fireEvent.click(firstTurn);
+    expect(firstTurn.getAttribute("aria-expanded")).toBe("false");
+    expect(done.queryByText("All 120 modules analyzed cleanly.")).toBeNull();
+    expect(done.queryByRole("button", { name: "Task prompt" })).toBeNull();
+    expect(done.getByText("The fix is fine.")).toBeTruthy();
+    fireEvent.click(firstTurn);
+    expect(done.getByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+
+    fireEvent.click(done.getByRole("button", { name: "Follow-up prompt" }));
+    expect(done.getByText("Look at the fix")).toBeTruthy();
+    fireEvent.click(done.getAllByRole("button", { name: /Open Final output/ })[1]!);
+    expect(openTab).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ section: "output", turn: 2 }),
+        title: "analyze-batch-001-output-2.md",
+      }),
+    );
+    done.lifecycle.unmount();
+
+    // The first report stays in sight while the second turn is under way.
+    const live = show("running");
+    expect(await live.findByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+    const worked = live.getByRole("button", { name: /Worked for 28s/ });
+    expect(worked.getAttribute("aria-expanded")).toBe("false");
+    const working = live.getByRole("button", { name: /^Working/ });
+    expect(working.getAttribute("aria-expanded")).toBe("true");
+    expect(live.getAllByRole("button", { name: /Open Final output/ })).toHaveLength(1);
+    live.lifecycle.unmount();
+  });
+
+  it("waits for fresh data when the window still holds what another version of the plugin sent", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tab = app.tabs.find((t) => t.id === "subagents")!;
+    const fresh = sampleWorkerDetail();
+    const { turns, ...rest } = fresh.detail!;
+    let answer: unknown = {
+      ...fresh,
+      detail: { ...rest, prompt: turns[0]!.prompt, finalOutput: turns[0]!.finalOutput },
+    };
+    const slot = renderSlot(
+      { component: tab.component as React.ComponentType<{ threadId: string; environment: null }> },
+      { threadId: "thr_1", environment: null },
+      {
+        rpc: {
+          listSubagents: () => sampleListResult(),
+          getSubagentDetail: () => answer as SubagentDetailResult,
+        },
+      },
+    );
+    await waitFor(() =>
+      expect(slot.inspection.rpcCalls.some((c) => c.method === "getSubagentDetail")).toBe(true),
+    );
+    await act(() => new Promise<void>((done) => setTimeout(done, 20)));
+    expect(slot.getByText("Loading subagent details…")).toBeTruthy();
+    answer = fresh;
+    fireEvent.click(slot.getByRole("button", { name: "Refresh subagents" }));
+    expect(await slot.findByText("All 120 modules analyzed cleanly.")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
+
+  it("copies a report and shows a check mark for two seconds, or keeps the icon when it could not", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const tab = app.tabs.find((t) => t.id === "subagents")!;
+    const show = (works: boolean) =>
+      renderSlot(
+        { component: tab.component as React.ComponentType<{ threadId: string; environment: null }> },
+        { threadId: "thr_1", environment: null },
+        {
+          experimental_copyToClipboard: async () => works,
+          rpc: {
+            listSubagents: () => sampleListResult(),
+            getSubagentDetail: () => sampleWorkerDetail(),
+          },
+        },
+      );
+
+    const slot = show(true);
+    const button = await slot.findByRole("button", { name: "Copy output" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => void fireEvent.click(button));
+      expect(button.textContent).toBe("Copied");
+      expect(slot.inspection.experimental_clipboardWrites).toEqual([
+        { text: "All 120 modules analyzed cleanly." },
+      ]);
+      act(() => void vi.advanceTimersByTime(2_000));
+      expect(button.textContent).toBe("Copy");
+    } finally {
+      vi.useRealTimers();
+    }
+    slot.lifecycle.unmount();
+
+    const denied = show(false);
+    const failing = await denied.findByRole("button", { name: "Copy output" });
+    await act(async () => void fireEvent.click(failing));
+    expect(failing.textContent).toBe("Copy");
+    denied.lifecycle.unmount();
+  });
+
+  it("keeps a prompt's shell variables and line breaks, and leaves its code alone", () => {
+    expect(promptMarkdown('Scripts go to $TMPDIR.\nFirst: export PATH="$HOME/bin"')).toBe(
+      'Scripts go to \\$TMPDIR.  \nFirst: export PATH="\\$HOME/bin"',
+    );
+    const code = "`echo $A $B`";
+    expect(promptMarkdown(code)).toBe(code);
+    const block = "```sh\necho $A\necho $B\n```";
+    expect(promptMarkdown(block)).toBe(block);
+    expect(promptMarkdown("costs \\$5")).toBe("costs \\$5");
+  });
+
   it("clears stale Thread A data on thread switch and formats unknown status & partial tokens cleanly (Important #4 & Minor #8)", async () => {
     const app = await loadPluginApp(() => import("../app.js"));
     const infoSlot = app.threadInfoSections.find((s) => s.id === "subagents")!;
@@ -787,6 +972,7 @@ describe("app.tsx frontend slots", () => {
       "final-branch-code-reviewer-prompt.md",
     );
     expect(makePromptFilename("   ")).toBe("task-prompt.md");
+    expect(makePromptFilename("Review", "output", 2)).toBe("review-output-2.md");
 
     const app = await loadPluginApp(() => import("../app.js"));
     const tabSlot = app.tabs.find(
@@ -835,6 +1021,7 @@ describe("app.tsx frontend slots", () => {
       params: {
         subagentId: "wf-1",
         title: "Analyze project modules",
+        turn: 1,
       },
       title: "analyze-project-modules-prompt.md",
     });

@@ -52,6 +52,8 @@ The thread card and the Info tab list the agents with one status icon, how long 
 
 Click an agent in the thread to open it in the Subagents tab, instead of expanding it in place. The "Running background agent" strip above the composer opens it too. While it works, you see its thoughts, commands and messages as they come.
 
+An agent that got another message after its report, as a reviewer does on a second round, shows each turn in order: what it was told, what it did and what it came back with. The header counts the turns, and each one folds.
+
 <img src="screenshots/overview.png" alt="A bb thread with four subagents on the left, and the Subagents tab on the right showing one of them at work: its thoughts, edits and a failed test run" width="100%">
 
 ### Result first, workers one level down
@@ -75,7 +77,8 @@ Click an agent in the thread to open it in the Subagents tab, instead of expandi
 
 | Provider | Where the data comes from |
 | --- | --- |
-| Claude Code, Codex, Cursor, Grok, Pi and other native providers | bb's own thread events |
+| Claude Code | bb's own thread events, and the task prompt from the agent's transcript under `CLAUDE_CONFIG_DIR` or `~/.claude` |
+| Codex, Cursor, Grok, Pi and other native providers | bb's own thread events, which leave out the task prompt (Codex keeps it encrypted) |
 | Antigravity (`acp-antigravity`, `agy`) | transcripts, messages and workflow logs under `~/.gemini/antigravity-cli/brain` |
 | OpenCode (`acp-opencode`) | `~/.local/share/opencode/opencode.db`, read-only |
 | Kimi Code (`acp-kimi-code`) | `KIMI_CODE_HOME`, `~/.kimi-code` or `~/.kimi` |

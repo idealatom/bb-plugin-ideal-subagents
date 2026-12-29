@@ -52,9 +52,8 @@ interface ThreadEvents {
   reading: Promise<void> | null;
 }
 
-/** Where a thread's subagent files are. */
+/** Which of a provider's files are about a thread's subagents. */
 interface HostSource {
-  environmentId: string;
   providerKind: HostProviderKind;
   providerThreadId: string;
 }
@@ -162,6 +161,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function readThread(threadId: string): Promise<{
     providerId: string;
+    environmentId: string | null;
     parentThreadActive: boolean;
     source: HostSource | null;
     reducer: SubagentReducer;
@@ -175,26 +175,27 @@ export default async function plugin(bb: BbPluginApi) {
     const providerKind = HOST_KIND_BY_PROVIDER[providerId];
     return {
       providerId,
+      environmentId,
       parentThreadActive: status === "active",
       source:
-        providerKind && environmentId && providerThreadId
-          ? { environmentId, providerKind, providerThreadId }
+        providerKind && providerThreadId
+          ? { providerKind, providerThreadId }
           : null,
       reducer: events.reducer,
     };
   }
 
   /** Asks the host that has the files; without it bb's events have to do. */
-  async function askHost<T extends { warning: string | null }>(
-    source: HostSource | null,
-    ask: (source: HostSource, hostId: string) => Promise<T>,
+  async function askHost<Source, T>(
+    environmentId: string | null,
+    source: Source | null,
+    ask: (source: Source, hostId: string) => Promise<T>,
   ): Promise<{ answer: T | null; hostWarning: string | null }> {
-    if (!source) return { answer: null, hostWarning: null };
+    if (!source || !environmentId) return { answer: null, hostWarning: null };
     try {
-      const { environmentId } = source;
       const { hostId } = await bb.sdk.environments.get({ environmentId });
       const answer = await ask(source, hostId);
-      return { answer, hostWarning: answer.warning };
+      return { answer, hostWarning: null };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return { answer: null, hostWarning: `Host data unavailable: ${reason}` };
@@ -203,9 +204,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(serverRpcContract, {
     listSubagents: async ({ threadId }, ctx) => {
-      const { providerId, parentThreadActive, source, reducer } =
+      const { providerId, environmentId, parentThreadActive, source, reducer } =
         await readThread(threadId);
       const { answer, hostWarning } = await askHost(
+        environmentId,
         source,
         ({ providerKind, providerThreadId }, hostId) =>
           hostClient.call(
@@ -218,14 +220,29 @@ export default async function plugin(bb: BbPluginApi) {
         threadId,
         providerId,
         subagents: mergeSummaries(reducer.list(), answer?.summaries ?? []),
-        hostWarning,
+        hostWarning: hostWarning ?? answer?.warning ?? null,
       };
     },
 
     getSubagentDetail: async ({ threadId, subagentId }, ctx) => {
-      const { parentThreadActive, source, reducer } = await readThread(threadId);
+      const { providerId, environmentId, parentThreadActive, source, reducer } =
+        await readThread(threadId);
       const id = reducer.agentIdOf(subagentId);
+      if (providerId === "claude-code") {
+        const { answer, hostWarning } = await askHost(
+          environmentId,
+          reducer.transcriptToRead(id),
+          (transcript, hostId) =>
+            hostClient.call("readClaudePrompt", transcript, {
+              hostId,
+              signal: ctx.experimental_signal,
+            }),
+        );
+        if (answer?.prompt) reducer.addPrompt(id, answer.prompt);
+        return { threadId, detail: reducer.detail(id), hostWarning };
+      }
       const { answer, hostWarning } = await askHost(
+        environmentId,
         source,
         ({ providerKind, providerThreadId }, hostId) =>
           hostClient.call(
@@ -242,7 +259,7 @@ export default async function plugin(bb: BbPluginApi) {
       return {
         threadId,
         detail: answer?.detail ?? reducer.detail(id),
-        hostWarning,
+        hostWarning: hostWarning ?? answer?.warning ?? null,
       };
     },
 

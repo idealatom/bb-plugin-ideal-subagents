@@ -37,6 +37,7 @@ import {
   elapsedMs,
   emptyList,
   isConfinedPath,
+  onlyTurn,
   statusOfUnfinished,
   type HostListResult,
 } from "./shared.js";
@@ -200,7 +201,6 @@ function readProgress(
     lastAt: call.startedAt,
     latestActivity: null,
   };
-  let turnIndex = 1;
   let fullTranscript: Map<number, TranscriptLine> | undefined;
 
   const readToolCall = (
@@ -240,7 +240,6 @@ function readProgress(
 
   lines.forEach((line, lineIndex) => {
     progress.lastAt = line.created_at ?? progress.lastAt;
-    if (line.type === "USER_INPUT" && progress.lastText !== null) turnIndex += 1;
     if (line.type !== "PLANNER_RESPONSE") return;
 
     progress.model = line.model ?? progress.model;
@@ -260,7 +259,7 @@ function readProgress(
     const outputs = outputsAfter(lines, lineIndex);
     const step: SubagentStep = {
       index: (line.step_index ?? progress.steps.length) + 1,
-      turnIndex,
+      turnIndex: 1,
       timestamp: line.created_at ?? null,
       status: "completed",
       model: progress.model,
@@ -338,33 +337,36 @@ function buildSubagent(source: Source, node: Node<SubagentCall>): Built {
           : statusOfUnfinished(call.logPath);
   const ended = status === "completed" || status === "failed";
   const finishedAt = ended ? (message?.timestamp ?? progress.lastAt) : null;
+  const summary: SubagentSummary = {
+    id: call.id,
+    parentId: call.parentId,
+    source: "agy",
+    kind: "subagent",
+    title: truncateChars(call.title, LIMITS.maxTitleChars),
+    subagentType: call.subagentType,
+    model: progress.model,
+    status,
+    startedAt: call.startedAt,
+    finishedAt,
+    durationMs: elapsedMs(call.startedAt, finishedAt),
+    stepCount: steps.length,
+    toolCallCount: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
+    childCount: childSummaries.length,
+    runningChildCount: childSummaries.filter(
+      (child) => child.status === "running",
+    ).length,
+    latestActivity: describeActivity(status, progress.latestActivity),
+    tokens: progress.tokens,
+  };
 
   return {
     detail: {
-      summary: {
-        id: call.id,
-        parentId: call.parentId,
-        source: "agy",
-        kind: "subagent",
-        title: truncateChars(call.title, LIMITS.maxTitleChars),
-        subagentType: call.subagentType,
-        model: progress.model,
-        status,
-        startedAt: call.startedAt,
-        finishedAt,
-        durationMs: elapsedMs(call.startedAt, finishedAt),
-        stepCount: steps.length,
-        toolCallCount: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
-        childCount: childSummaries.length,
-        runningChildCount: childSummaries.filter(
-          (child) => child.status === "running",
-        ).length,
-        latestActivity: describeActivity(status, progress.latestActivity),
-        tokens: progress.tokens,
-      },
-      prompt:
+      summary,
+      turns: onlyTurn(
+        summary,
         call.prompt && truncateText(call.prompt, LIMITS.maxPromptOrOutputBytes),
-      finalOutput: output && truncateText(output, LIMITS.maxPromptOrOutputBytes),
+        output && truncateText(output, LIMITS.maxPromptOrOutputBytes),
+      ),
       steps: steps.slice(-LIMITS.maxSteps),
       children: sortChildSubagents(childSummaries).slice(0, LIMITS.maxChildren),
     },
@@ -493,35 +495,38 @@ function buildWorkflow(source: Source, node: Node<WorkflowCall>): Built {
         ? "running"
         : statusOfUnfinished(call.logPath);
   const finishedAt = message?.timestamp ?? null;
+  const summary: SubagentSummary = {
+    id: call.id,
+    parentId: call.parentId,
+    source: "agy",
+    kind: "workflow",
+    title: truncateChars(call.title, LIMITS.maxTitleChars),
+    subagentType: "workflow",
+    model: null,
+    status,
+    startedAt: call.startedAt,
+    finishedAt,
+    durationMs: elapsedMs(call.startedAt, finishedAt),
+    stepCount: log.steps.length,
+    toolCallCount: 0,
+    childCount: workers.length,
+    runningChildCount: workers.filter(({ status }) => status === "running")
+      .length,
+    latestActivity: describeActivity(
+      status,
+      log.steps.at(-1)?.text ?? "Running…",
+    ),
+    tokens: null,
+  };
 
   return {
     detail: {
-      summary: {
-        id: call.id,
-        parentId: call.parentId,
-        source: "agy",
-        kind: "workflow",
-        title: truncateChars(call.title, LIMITS.maxTitleChars),
-        subagentType: "workflow",
-        model: null,
-        status,
-        startedAt: call.startedAt,
-        finishedAt,
-        durationMs: elapsedMs(call.startedAt, finishedAt),
-        stepCount: log.steps.length,
-        toolCallCount: 0,
-        childCount: workers.length,
-        runningChildCount: workers.filter(({ status }) => status === "running")
-          .length,
-        latestActivity: describeActivity(
-          status,
-          log.steps.at(-1)?.text ?? "Running…",
-        ),
-        tokens: null,
-      },
-      prompt: call.scriptPath && `Workflow script: ${call.scriptPath}`,
-      finalOutput:
+      summary,
+      turns: onlyTurn(
+        summary,
+        call.scriptPath && `Workflow script: ${call.scriptPath}`,
         output && truncateText(output.trim(), LIMITS.maxPromptOrOutputBytes),
+      ),
       steps: log.steps.slice(-LIMITS.maxSteps),
       children: sortChildSubagents(workers).slice(0, LIMITS.maxChildren),
     },

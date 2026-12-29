@@ -155,7 +155,7 @@ describe("host-opencode adapter", () => {
     expect(detail!.children[0]!.status).toBe("running");
     expect(detail!.steps.some((st) => st.thinking?.includes("Checking plan"))).toBe(true);
     expect(detail!.steps.flatMap((st) => st.toolCalls)[0]!.name).toBe("read");
-    expect(detail!.finalOutput).toContain("Review finished with 0 blockers.");
+    expect(detail!.turns.at(-1)!.finalOutput).toContain("Review finished with 0 blockers.");
 
     const { detail: nestedDetail } = await getOpenCodeSubagentDetail(parentId, child2, { dbPath });
     expect(nestedDetail).not.toBeNull();
@@ -235,7 +235,7 @@ describe("host-opencode adapter", () => {
       "ses_legacy_child",
       { dbPath },
     );
-    expect(detail?.finalOutput).toBe("Legacy result");
+    expect(detail?.turns.at(-1)!.finalOutput).toBe("Legacy result");
     expect(detail?.summary).toMatchObject({ stepCount: 1, toolCallCount: 1 });
   });
 

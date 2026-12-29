@@ -128,8 +128,8 @@ describe("host-zcode adapter", () => {
       { homes: [home], parentThreadActive: true },
     );
     expect(parentDetail).not.toBeNull();
-    expect(parentDetail!.prompt).toBe("Review module boundaries");
-    expect(parentDetail!.finalOutput).toBe(
+    expect(parentDetail!.turns[0]!.prompt).toBe("Review module boundaries");
+    expect(parentDetail!.turns.at(-1)!.finalOutput).toBe(
       "## Architecture Report\n\nBoundaries look clean.",
     );
     expect(parentDetail!.children).toHaveLength(1);
@@ -216,7 +216,7 @@ describe("host-zcode adapter", () => {
       homes: [home],
     });
     expect(detail).not.toBeNull();
-    expect(detail!.finalOutput).toBeNull();
+    expect(detail!.turns.at(-1)!.finalOutput).toBeNull();
   });
 
   it("handles parentSessionId cycles, short suffixes, invalid agentId, out-of-range timestamps, and watches the thread's agents", async () => {
@@ -288,7 +288,7 @@ describe("host-zcode adapter", () => {
     expect(detailU!.summary.title).toBe("First non-empty prompt line");
     expect(detailU!.summary.status).toBe("unknown");
     expect(detailU!.summary.latestActivity).toBeNull();
-    expect(detailU!.finalOutput).toBe("Relative output body");
+    expect(detailU!.turns.at(-1)!.finalOutput).toBe("Relative output body");
 
     // Symlinked metadata.json / output.txt inside a valid agent dir must be rejected
     const outside = makeHome();

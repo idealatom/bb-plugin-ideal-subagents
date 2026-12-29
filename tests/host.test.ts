@@ -289,7 +289,7 @@ describe("host.ts entry", () => {
         subagentId: "agent_1",
       });
       expect(detail.detail).not.toBeNull();
-      expect(detail.detail!.finalOutput).toBe("Task fallback output");
+      expect(detail.detail!.turns.at(-1)!.finalOutput).toBe("Task fallback output");
     } finally {
       await harness.experimental_dispose();
     }
